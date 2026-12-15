@@ -37,6 +37,8 @@
 const struct port_cfg us48_unit1_cfgs[] = { US48_PORTS_UNIT1 };
 /* Unit 0 (host SoC, AXI CMIC): front 1 = ge1 = management. */
 static const struct port_cfg unit0_cfgs[] = { US48_PORTS_UNIT0 };
+/* US-24-250W: the same BCM53344 alone, fronts 1-24 + SFP xe25/xe26 (hwdb/board/us24/ports.toml); no unit 1 */
+static const struct port_cfg us24_cfgs[] = { US24_PORTS_UNIT0 };
 const int us48_unit1_nports = ARRAY_SIZE(us48_unit1_cfgs);
 EXPORT_SYMBOL_GPL(us48_unit1_cfgs);
 EXPORT_SYMBOL_GPL(us48_unit1_nports);
@@ -2061,6 +2063,8 @@ static int us48_cmic_plat_probe(struct platform_device *pdev)
 	const struct firmware *fw = NULL;
 	struct us48_cmic *u = NULL;
 	void __iomem *cmic = devm_ioremap(&pdev->dev, UNIT0_CMIC_BASE, UNIT0_CMIC_LEN);
+	bool us24 = of_machine_is_compatible("ubnt,unifi-us-24-250w");
+	const struct port_cfg *cfgs = us24 ? us24_cfgs : unit0_cfgs;
 	int ret;
 
 	if (!cmic)
@@ -2070,8 +2074,8 @@ static int us48_cmic_plat_probe(struct platform_device *pdev)
 	if (request_firmware(&fw, "us48-tsc.bin", &pdev->dev))
 		fw = NULL;		/* us48_tsc_init logs it: xe51/xe52 stay down */
 	ret = us48_chip_cold_init(&pdev->dev, cmic, NULL, NULL, 0);
-	ret = ret ?: us48_probe_common(&pdev->dev, &pdev->dev, cmic, NULL, NULL, unit0_cfgs, ARRAY_SIZE(unit0_cfgs), 0, fw,
-				       us48_tsc_init, &u);
+	ret = ret ?: us48_probe_common(&pdev->dev, &pdev->dev, cmic, NULL, NULL, cfgs,
+				       us24 ? ARRAY_SIZE(us24_cfgs) : ARRAY_SIZE(unit0_cfgs), 0, fw, us48_tsc_init, &u);
 	release_firmware(fw);
 	if (!ret) {
 		platform_set_drvdata(pdev, u);

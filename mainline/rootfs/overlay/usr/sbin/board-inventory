@@ -1,0 +1,49 @@
+#!/bin/sh
+# Inventory of a board without a port yet, for the serial log. Reads only: registers, flash partitions, I2C read-byte probes.
+# "board-inventory mux BUS" also scans behind a PCA9548 at 0x70 on BUS: that writes its channel register (volatile), so only
+# after the plain run showed 0x70 on that bus.
+rd() { printf '%-16s %s = ' "$1" "$2"; devmem "$2" 32 2>&1 || echo "read failed"; }
+
+if [ "$1" = mux ]; then
+	for ch in 0 1 2 3 4 5 6 7; do
+		echo "== i2c-$2 mux 0x70 channel $ch"
+		i2cset -y "$2" 0x70 $((1 << ch)) && i2cdetect -y -r "$2"
+	done
+	i2cset -y "$2" 0x70 0
+	exit
+fi
+
+echo "== board"
+tr '\0' ' ' < /proc/device-tree/compatible; echo
+uname -a
+grep -e Hardware -e Revision -e 'model name' /proc/cpuinfo
+grep MemTotal /proc/meminfo
+
+echo "== soc"
+rd cca.chipid 0x18000000
+rd cca.gpio_in 0x18000060
+rd cca.gpio_out 0x18000064
+rd cca.gpio_outen 0x18000068
+rd cmic.dev_rev_id 0x48010224
+
+echo "== flash"
+cat /proc/mtd
+for m in /sys/class/mtd/mtd*ro; do
+	[ -e "$m" ] || continue
+	n=$(cat "${m%ro}/name")	# mtdNro has no name attribute; mtdN does
+	printf '%-10s %s\n' "$n" "$(sha1sum < "/dev/${m##*/}" | cut -d' ' -f1)"
+	# sysid, vendor, BOM revision; the MAC addresses before them stay out of the log
+	[ "$n" = EEPROM ] && hexdump -s 12 -n 8 -C "/dev/${m##*/}"
+done
+
+echo "== i2c"
+i2cdetect -l
+for b in /dev/i2c-*; do
+	[ -e "$b" ] || continue
+	echo "-- ${b#/dev/}"
+	i2cdetect -y -r "${b#/dev/i2c-}"
+done
+
+echo "== dmesg"
+dmesg
+echo "== inventory done"

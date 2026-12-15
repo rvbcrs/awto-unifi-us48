@@ -1,8 +1,12 @@
 #!/bin/sh
-# Switch port driver first: ge1 = management (house LAN test address), xe49/xe50 = second chip 10G.
+# Switch port driver first: ge1 = management, xe49/xe50 = second chip 10G.
 # Early matters: stock leaves unit 1 RX DMA running into old RAM until the driver aborts it.
 
-IP=192.168.25.207/24	# ip-registry: us48-boot
+# Addresses: MGMT_IP (ge1) = dhcp | ADDR/LEN, BR_IP (br0, S06) = ADDR/LEN | empty. Set in /etc/us48-net.conf (image)
+# or /config/us48-net.conf (this unit, wins); both are sh fragments. Default: DHCP on ge1, no address on br0.
+MGMT_IP=dhcp
+BR_IP=
+for f in /etc/us48-net.conf /config/us48-net.conf; do [ -r $f ] && . $f; done
 M=/lib/modules/$(uname -r)
 
 exec 2>/dev/kmsg
@@ -14,7 +18,13 @@ insmod $M/us48_cmic.ko unit0=1 || { echo "us48-net: insmod failed rc=$?" > /dev/
 # us48_pci creates the aux devices (a2, cmic, clk); the xe driver binds to us48_pci.cmic
 insmod $M/us48_pci.ko || echo "us48-net: insmod us48_pci failed rc=$?" > /dev/kmsg
 insmod $M/us48_cmic_xe.ko || echo "us48-net: insmod xe failed rc=$?" > /dev/kmsg
+# A unit 1 whose cold init failed is taken out again (seen on a board whose unit 1 PLLs do not lock: no GPHY, no
+# frames, an S-channel timeout on every poll): unit 0 runs on as a 24-port switch. rmmod us48_cmic_xe leaves ge1 up.
+if dmesg | grep -q 'unit 1 cold init: .* FAILED'; then
+	rmmod us48_cmic_xe && echo "us48-net: unit 1 cold init failed: us48_cmic_xe removed, unit 0 only (front 1-24, SFP 1/2)" > /dev/kmsg
+fi
 for i in ge1 xe49 xe50; do
+	[ -d /sys/class/net/$i ] || continue
 	echo 1 > /proc/sys/net/ipv6/conf/$i/disable_ipv6
 	ip link set $i up
 done
@@ -25,8 +35,13 @@ done
 # One address, several ports on the same LAN (ge1 + xe49): answer ARP only on the port that owns the address, source from it (#146)
 echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore
 echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce
-ip addr add $IP dev ge1
-# br0 (S06) is on the same subnet: replies from .207 leave ge1 (source rule, table 207)
-ip route add 192.168.25.0/24 dev ge1 table 207
-ip rule add from 192.168.25.207 lookup 207
+if [ "$MGMT_IP" = dhcp ]; then
+	# lease handling: /usr/share/udhcpc/default.script; -b: keeps trying in the background until a server answers
+	udhcpc -i ge1 -b -S -p /run/udhcpc.ge1.pid -x hostname:"$(hostname)" > /dev/null &
+else
+	ip addr add $MGMT_IP dev ge1
+	# br0 (S06) may be on the same subnet: replies from the ge1 address leave ge1 (source rule, table 207)
+	ip route add $(ipcalc -n -p $MGMT_IP | sed -n 's/NETWORK=//p')/${MGMT_IP#*/} dev ge1 table 207
+	ip rule add from ${MGMT_IP%/*} lookup 207
+fi
 echo "us48-net: done" > /dev/kmsg

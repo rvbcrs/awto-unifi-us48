@@ -29,8 +29,13 @@ for i in $(seq 2 48) xe49 xe50; do
 	brctl addif br0 $p && n=$((n + 1)) || echo "us48-bridge: addif $p failed rc=$?" > /dev/kmsg
 done
 echo "us48-bridge: br0 with $n ports" > /dev/kmsg
-# Mgmt from any bridged port (stock: IP on the CPU side). ge1 + br0 share 192.168.25.0/24:
-# arp_ignore=1/arp_announce=2 (S04) keep ARP per owner; source rules send replies out the interface that owns the source address.
-ip addr add 192.168.25.210/24 dev br0	# ip-registry: us48-br0
-ip route add 192.168.25.0/24 dev br0 table 210
-ip rule add from 192.168.25.210 lookup 210
+# Mgmt from any bridged port (stock: IP on the CPU side), only when BR_IP is set (S04 head: /etc/us48-net.conf,
+# /config/us48-net.conf). ge1 + br0 may share a subnet: arp_ignore=1/arp_announce=2 (S04) keep ARP per owner; source
+# rules send replies out the interface that owns the source address.
+BR_IP=
+for f in /etc/us48-net.conf /config/us48-net.conf; do [ -r $f ] && . $f; done
+if [ -n "$BR_IP" ]; then
+	ip addr add $BR_IP dev br0
+	ip route add $(ipcalc -n -p $BR_IP | sed -n 's/NETWORK=//p')/${BR_IP#*/} dev br0 table 210
+	ip rule add from ${BR_IP%/*} lookup 210
+fi

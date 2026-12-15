@@ -15,6 +15,8 @@ CTRL4=$(printf 0x%08x $(( (0x0006c0c9 & ~(0xff << 3)) | (MDIV << 3) )))
 rd() { echo "$1 rreg 16 $2 1" > $P; sed 's/.*: //' $P; }
 for u in 1 0; do
 	v=$(rd $u 0x02031400)	# TOP_MISC_CONTROL_1: b11 lets the CMIC load the PLL
+	# a unit that is not there (unit 1 removed by S04us48-net) answers "err nodev ...": skip it, do the other one
+	case $v in ''|*[!0-9a-f]*) echo "us48-pll: unit $u: no register access ($v), skipped" > /dev/kmsg; continue ;; esac
 	echo "$u wreg 16 0x02031400 1 $(printf 0x%08x $((0x$v | 0x800)))" > $P
 	echo "$u wreg 16 0x02039000 1 $CTRL4" > $P	# CTRL4 mdiv [10:3]
 	echo "$u wreg 16 0x02038800 1 0" > $P		# CTRL2 LOAD_EN 0 -> 0x000c0000

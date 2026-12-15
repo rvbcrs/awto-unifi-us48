@@ -1,0 +1,798 @@
+From 3d13ecd67c14f84c8d090e440eb9613b1da03627 Mon Sep 17 00:00:00 2001
+From: Ramon van Bruggen <ramonvanbruggen@gmail.com>
+Date: Sun, 13 Dec 2026 11:26:26 +0100
+Subject: [PATCH] ARM: dts: broadcom: Add Ubiquiti UniFi US-24-250W
+
+The UniFi Switch 24 PoE 250W uses one BCM53344 Hurricane 2 SoC as board
+controller and switch. It ships with the same stock boot loader and the
+same 32 MiB flash layout as the US-48-500W, and stock firmware configures
+its chip exactly like unit 0 of the US-48-500W: same SDK properties and
+port map, same I2C mux channels for SFP, PoE and LM75, same board SPI
+frames and GPIO use, with one chain select pin instead of two.
+
+Board devices follow the US-48-500W tree for unit 0: fan and board IO on
+the CMIC MSPI, six BCM59111 PoE chips on mux channel 4 with their reset
+line, two LM75 on channel 6 with the quiet-rule thermal zones, the two
+1G SFP cages and the switch ports for us48_cmic. Left out until verified:
+the system LED, the reset button, the PoE INT line, the second RAM bank.
+Every flash partition stays read-only except cfg, the stock configuration
+partition: it holds the persistent /config (jffs2) once the owner has
+backed it up and formatted it.
+
+Signed-off-by: TODO
+---
+ .../devicetree/bindings/arm/bcm/brcm,hr2.yaml |   1 +
+ arch/arm/boot/dts/broadcom/Makefile           |   1 +
+ .../bcm53344-ubnt-unifi-us-24-250w.dts        | 736 ++++++++++++++++++
+ 3 files changed, 738 insertions(+)
+ create mode 100644 arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
+
+diff --git a/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml b/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml
+index c4d9017..a1738dd 100644
+--- a/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml
++++ b/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml
+@@ -28,6 +28,7 @@ properties:
+ 
+       - items:
+           - enum:
++              - ubnt,unifi-us-24-250w
+               - ubnt,unifi-us-48-500w
+           - const: brcm,bcm53344
+           - const: brcm,hr2
+diff --git a/arch/arm/boot/dts/broadcom/Makefile b/arch/arm/boot/dts/broadcom/Makefile
+index b4b1605..0d6a887 100644
+--- a/arch/arm/boot/dts/broadcom/Makefile
++++ b/arch/arm/boot/dts/broadcom/Makefile
+@@ -109,6 +109,7 @@ dtb-$(CONFIG_ARCH_BCM_CYGNUS) += \
+ 	bcm958305k.dtb
+ dtb-$(CONFIG_ARCH_BCM_HR2) += \
+ 	bcm53340-ubnt-unifi-switch8.dtb \
++	bcm53344-ubnt-unifi-us-24-250w.dtb \
+ 	bcm53344-ubnt-unifi-us-48-500w.dtb
+ dtb-$(CONFIG_ARCH_BCM_MOBILE) += \
+ 	bcm28155-ap.dtb \
+diff --git a/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts b/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
+new file mode 100644
+index 0000000..b619ec8
+--- /dev/null
++++ b/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
+@@ -0,0 +1,736 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++/*
++ * DTS for Ubiquiti UniFi Switch 24 PoE 250W (US-24-250W)
++ *
++ * One BCM53344 Hurricane 2 SoC: board controller and switch, no second
++ * switch chip on PCIe. Stock firmware configures this chip exactly like
++ * unit 0 of the US-48-500W (same SDK properties, port map, I2C mux
++ * channels, board SPI frames, GPIO use), so the board devices follow
++ * that tree. Sources: UnifiFW docs/SWITCHDRVR_FINDINGS.md. Nothing here
++ * is verified on a US-24 yet. Left out until it is: the system LED and
++ * the reset button (no stock evidence for their pins), the PoE INT
++ * line and the second RAM bank. The only writable flash partition is
++ * cfg (stock configuration), for /config after a backup (us24-persist).
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/gpio/gpio.h>
++
++#include "bcm-hr2.dtsi"
++
++/ {
++	compatible = "ubnt,unifi-us-24-250w", "brcm,bcm53344", "brcm,hr2";
++	model = "Ubiquiti UniFi Switch 24 PoE 250W";
++
++	aliases {
++		serial0 = &uart1;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++	};
++
++	/*
++	 * Low bank only. The stock boot loader loads and runs here, so it
++	 * exists on every unit; a second bank at 0x68000000 is not verified
++	 * on this board.
++	 */
++	memory@0 {
++		device_type = "memory";
++		reg = <0x00000000 0x08000000>;
++	};
++
++	reboot {
++		compatible = "syscon-reboot";
++		regmap = <&dmu>;
++		offset = <0x200>;
++		mask = <0x2>;
++		value = <0x0>;
++	};
++
++	/* CMIC of the BCM53344: MSPI board IO, GP pins and the die temperature sensor, all out of tree (kernel/us48-*) */
++	mspi: spi@48001500 {
++		compatible = "ubnt,us48-cmic-mspi";
++		reg = <0x48001500 0x184>;
++		clocks = <&apb_clk>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		fan: fan@0 {
++			compatible = "ubnt,us48-fan";
++			reg = <0>;
++			spi-max-frequency = <177305>;
++			spi-cpol;
++			spi-cpha;
++			/* one select pin on a one-chip board (stock): GP0 1 = fan + PoE mode chain, 0 = PoE LED chain */
++			select-gpios = <&gp0 0 GPIO_ACTIVE_HIGH>;
++			/* a zone that stops reading forces the fail level */
++			us48,watch-zones = "lm75-48", "lm75-49", "die0";
++			#cooling-cells = <2>;
++		};
++	};
++
++	gp0: gpio@48002000 {
++		compatible = "ubnt,us48-cmic-gpio";
++		reg = <0x48002000 0x50>;
++		gpio-controller;
++		#gpio-cells = <2>;
++	};
++
++	pvtmon0: thermal-sensor@48032000 {
++		compatible = "ubnt,us48-pvtmon";
++		reg = <0x48032000 0x100>;
++		#thermal-sensor-cells = <0>;
++	};
++
++	/* Quiet rule as the US-48-500W (docs/fan.md): level 0; 100 % at an LM75 >= 80 C or the die >= 95 C, back at 70 C / 85 C */
++	thermal-zones {
++		lm75-48 {
++			polling-delay = <2000>;
++			polling-delay-passive = <2000>;
++			thermal-sensors = <&lm75_48 0>;
++
++			trips {
++				lm75_48_hot: hot {
++					temperature = <80000>;
++					hysteresis = <10000>;
++					type = "active";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&lm75_48_hot>;
++					cooling-device = <&fan 3 3>;
++				};
++			};
++		};
++
++		lm75-49 {
++			polling-delay = <2000>;
++			polling-delay-passive = <2000>;
++			thermal-sensors = <&lm75_49 0>;
++
++			trips {
++				lm75_49_hot: hot {
++					temperature = <80000>;
++					hysteresis = <10000>;
++					type = "active";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&lm75_49_hot>;
++					cooling-device = <&fan 3 3>;
++				};
++			};
++		};
++
++		die0 {
++			polling-delay = <2000>;
++			polling-delay-passive = <2000>;
++			thermal-sensors = <&pvtmon0>;
++
++			trips {
++				die0_hot: hot {
++					temperature = <95000>;
++					hysteresis = <10000>;
++					type = "active";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&die0_hot>;
++					cooling-device = <&fan 3 3>;
++				};
++			};
++		};
++	};
++
++	/*
++	 * PoE budget as the US-48-500W tree: 30 W reserved per port, 24 x 30 W. The stock budget is 250 W - 30 W = 220 W
++	 * (ubnthal); enforcing it is the measured-power watcher's job (bcm59111 power_limit_mw).
++	 */
++	poe_total: regulator-poe-total {
++		compatible = "regulator-fixed";
++		regulator-name = "poe-total";
++		regulator-min-microvolt = <54000000>;
++		regulator-max-microvolt = <54000000>;
++		regulator-power-budget-milliwatt = <720000>;
++	};
++
++	poe_card0: regulator-poe-card0 {
++		compatible = "regulator-fixed";
++		regulator-name = "poe-card0";
++		regulator-min-microvolt = <54000000>;
++		regulator-max-microvolt = <54000000>;
++		regulator-power-budget-milliwatt = <720000>;
++		vin-supply = <&poe_total>;
++	};
++
++	/*
++	 * SFP cages (stock): presence = ChipcommonA GPIO 2/3 (low = present), TX disable = CMIC GP pin 2/3 (1 while empty).
++	 * No LOS or TX fault pin found.
++	 */
++	sfp25: sfp-25 {
++		compatible = "sff,sfp";
++		i2c-bus = <&sfp25_i2c>;
++		mod-def0-gpios = <&cca0 2 GPIO_ACTIVE_LOW>;
++		tx-disable-gpios = <&gp0 2 GPIO_ACTIVE_HIGH>;
++	};
++
++	sfp26: sfp-26 {
++		compatible = "sff,sfp";
++		i2c-bus = <&sfp26_i2c>;
++		mod-def0-gpios = <&cca0 3 GPIO_ACTIVE_LOW>;
++		tx-disable-gpios = <&gp0 3 GPIO_ACTIVE_HIGH>;
++	};
++
++	/* Ports of us48_cmic (out of tree, table hwdb/board/us24/ports.toml), reg = front port */
++	ethernet-switch {
++		ethernet-ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@1 {
++				reg = <1>;
++				label = "ge1";
++				pses = <&pse_pi_1>;
++			};
++
++			port@2 {
++				reg = <2>;
++				label = "ge2";
++				pses = <&pse_pi_2>;
++			};
++
++			port@3 {
++				reg = <3>;
++				label = "ge3";
++				pses = <&pse_pi_3>;
++			};
++
++			port@4 {
++				reg = <4>;
++				label = "ge4";
++				pses = <&pse_pi_4>;
++			};
++
++			port@5 {
++				reg = <5>;
++				label = "ge5";
++				pses = <&pse_pi_5>;
++			};
++
++			port@6 {
++				reg = <6>;
++				label = "ge6";
++				pses = <&pse_pi_6>;
++			};
++
++			port@7 {
++				reg = <7>;
++				label = "ge7";
++				pses = <&pse_pi_7>;
++			};
++
++			port@8 {
++				reg = <8>;
++				label = "ge8";
++				pses = <&pse_pi_8>;
++			};
++
++			port@9 {
++				reg = <9>;
++				label = "ge9";
++				pses = <&pse_pi_9>;
++			};
++
++			port@a {
++				reg = <10>;
++				label = "ge10";
++				pses = <&pse_pi_10>;
++			};
++
++			port@b {
++				reg = <11>;
++				label = "ge11";
++				pses = <&pse_pi_11>;
++			};
++
++			port@c {
++				reg = <12>;
++				label = "ge12";
++				pses = <&pse_pi_12>;
++			};
++
++			port@d {
++				reg = <13>;
++				label = "ge13";
++				pses = <&pse_pi_13>;
++			};
++
++			port@e {
++				reg = <14>;
++				label = "ge14";
++				pses = <&pse_pi_14>;
++			};
++
++			port@f {
++				reg = <15>;
++				label = "ge15";
++				pses = <&pse_pi_15>;
++			};
++
++			port@10 {
++				reg = <16>;
++				label = "ge16";
++				pses = <&pse_pi_16>;
++			};
++
++			port@11 {
++				reg = <17>;
++				label = "ge17";
++				pses = <&pse_pi_17>;
++			};
++
++			port@12 {
++				reg = <18>;
++				label = "ge18";
++				pses = <&pse_pi_18>;
++			};
++
++			port@13 {
++				reg = <19>;
++				label = "ge19";
++				pses = <&pse_pi_19>;
++			};
++
++			port@14 {
++				reg = <20>;
++				label = "ge20";
++				pses = <&pse_pi_20>;
++			};
++
++			port@15 {
++				reg = <21>;
++				label = "ge21";
++				pses = <&pse_pi_21>;
++			};
++
++			port@16 {
++				reg = <22>;
++				label = "ge22";
++				pses = <&pse_pi_22>;
++			};
++
++			port@17 {
++				reg = <23>;
++				label = "ge23";
++				pses = <&pse_pi_23>;
++			};
++
++			port@18 {
++				reg = <24>;
++				label = "ge24";
++				pses = <&pse_pi_24>;
++			};
++
++			port@19 {
++				reg = <25>;
++				label = "xe25";
++				phy-mode = "10gbase-r";
++				managed = "in-band-status";
++				sfp = <&sfp25>;
++			};
++
++			port@1a {
++				reg = <26>;
++				label = "xe26";
++				phy-mode = "10gbase-r";
++				managed = "in-band-status";
++				sfp = <&sfp26>;
++			};
++		};
++	};
++
++	/* CMIC CMC0 IRQ_STAT0/1 behind UC0_IRQ_MASK0/1 -> GIC SPI 162 (SoC fact, US-48-500W unit 0): STAT1 bit 0 = SMBus, STAT0 = DMA */
++	cmic_irq: interrupt-controller@48031400 {
++		compatible = "ubnt,us48-cmic-irq";
++		reg = <0x48031400 0x34>;
++		interrupt-controller;
++		#interrupt-cells = <1>;
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_SPI 162 IRQ_TYPE_LEVEL_HIGH>;
++	};
++
++	/* SMBus controller in the CMIC of the BCM53344 */
++	i2c@48000000 {
++		compatible = "brcm,iproc-i2c";
++		reg = <0x48000000 0x50>;
++		interrupt-parent = <&cmic_irq>;
++		interrupts = <0>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		clock-frequency = <100000>;
++
++		/* Stock mux0: control byte 0x04/0x08 = SFP 1/2, 0x10 = PoE, 0x40 = LM75 */
++		i2c-mux@70 {
++			compatible = "nxp,pca9548";
++			reg = <0x70>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			i2c-mux-idle-disconnect;
++
++			/* SFP 1/2 = front 25/26 (module EEPROM 0x50, DDM 0x51) */
++			sfp25_i2c: i2c@2 {
++				reg = <2>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++
++			sfp26_i2c: i2c@3 {
++				reg = <3>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++			};
++
++			/* PoE card (front 1-24): chip 0x28 + n = ports 4n+1..4n+4; labels follow the stock sensor names */
++			i2c@4 {
++				reg = <4>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				ethernet-pse@28 {
++					compatible = "brcm,bcm59111";
++					reg = <0x28>;
++					label = "PoE-01";
++					/* one reset line for all six chips (stock: HAL GPIO 13 = ChipcommonA bit 9, low pulse); bcm59111 takes it from PoE-01 */
++					reset-gpios = <&cca0 9 GPIO_ACTIVE_LOW>;
++
++					/* PIs 0..3 = channels 1..4 = front ports 1..4 (stock: port i -> chip i/4, channel i mod 4 + 1) */
++					pse-pis {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pse_pi_1: pse-pi@0 {
++							reg = <0>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_2: pse-pi@1 {
++							reg = <1>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_3: pse-pi@2 {
++							reg = <2>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_4: pse-pi@3 {
++							reg = <3>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++					};
++				};
++
++				ethernet-pse@29 {
++					compatible = "brcm,bcm59111";
++					reg = <0x29>;
++					label = "PoE-02";
++
++					/* PIs 0..3 = channels 1..4 = front ports 5..8 (stock: port i -> chip i/4, channel i mod 4 + 1) */
++					pse-pis {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pse_pi_5: pse-pi@0 {
++							reg = <0>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_6: pse-pi@1 {
++							reg = <1>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_7: pse-pi@2 {
++							reg = <2>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_8: pse-pi@3 {
++							reg = <3>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++					};
++				};
++
++				ethernet-pse@2a {
++					compatible = "brcm,bcm59111";
++					reg = <0x2a>;
++					label = "PoE-03";
++
++					/* PIs 0..3 = channels 1..4 = front ports 9..12 (stock: port i -> chip i/4, channel i mod 4 + 1) */
++					pse-pis {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pse_pi_9: pse-pi@0 {
++							reg = <0>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_10: pse-pi@1 {
++							reg = <1>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_11: pse-pi@2 {
++							reg = <2>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_12: pse-pi@3 {
++							reg = <3>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++					};
++				};
++
++				ethernet-pse@2b {
++					compatible = "brcm,bcm59111";
++					reg = <0x2b>;
++					label = "PoE-04";
++
++					/* PIs 0..3 = channels 1..4 = front ports 13..16 (stock: port i -> chip i/4, channel i mod 4 + 1) */
++					pse-pis {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pse_pi_13: pse-pi@0 {
++							reg = <0>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_14: pse-pi@1 {
++							reg = <1>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_15: pse-pi@2 {
++							reg = <2>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_16: pse-pi@3 {
++							reg = <3>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++					};
++				};
++
++				ethernet-pse@2c {
++					compatible = "brcm,bcm59111";
++					reg = <0x2c>;
++					label = "PoE-05";
++
++					/* PIs 0..3 = channels 1..4 = front ports 17..20 (stock: port i -> chip i/4, channel i mod 4 + 1) */
++					pse-pis {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pse_pi_17: pse-pi@0 {
++							reg = <0>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_18: pse-pi@1 {
++							reg = <1>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_19: pse-pi@2 {
++							reg = <2>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_20: pse-pi@3 {
++							reg = <3>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++					};
++				};
++
++				ethernet-pse@2d {
++					compatible = "brcm,bcm59111";
++					reg = <0x2d>;
++					label = "PoE-06";
++
++					/* PIs 0..3 = channels 1..4 = front ports 21..24 (stock: port i -> chip i/4, channel i mod 4 + 1) */
++					pse-pis {
++						#address-cells = <1>;
++						#size-cells = <0>;
++
++						pse_pi_21: pse-pi@0 {
++							reg = <0>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_22: pse-pi@1 {
++							reg = <1>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_23: pse-pi@2 {
++							reg = <2>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++
++						pse_pi_24: pse-pi@3 {
++							reg = <3>;
++							#pse-cells = <0>;
++							vpwr-supply = <&poe_card0>;
++						};
++					};
++				};
++			};
++
++			i2c@6 {
++				reg = <6>;
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				lm75_48: temperature-sensor@48 {
++					compatible = "national,lm75b";
++					reg = <0x48>;
++					label = "TEMP-1";
++					#thermal-sensor-cells = <1>;
++				};
++
++				lm75_49: temperature-sensor@49 {
++					compatible = "national,lm75b";
++					reg = <0x49>;
++					label = "TEMP-2";
++					#thermal-sensor-cells = <1>;
++				};
++			};
++		};
++	};
++};
++
++/* Stock firmware restarts by clearing bit 1 of the DMU register at 0x3f200 */
++&{/axi@18000000} {
++	dmu: syscon@3f000 {
++		compatible = "brcm,hr2-dmu", "syscon";
++		reg = <0x3f000 0x1000>;
++	};
++};
++
++/* ChipcommonA GPIO (kernel/us48-cca-gpio); this tree only requests 2/3 (input) and 9 (PoE reset) */
++&{/axi@18000000} {
++	cca0: gpio@60 {
++		compatible = "ubnt,us48-cca-gpio";
++		reg = <0x60 0xc>;
++		gpio-controller;
++		#gpio-cells = <2>;
++		ngpios = <12>;
++		gpio-line-names = "", "", "sfp25-present", "sfp26-present",
++				  "", "", "", "",
++				  "", "pse-reset", "", "";
++	};
++};
++
++&uart1 {
++	status = "okay";
++};
++
++&qspi {
++	status = "okay";
++
++	/* Single-line reads: no spi-rx-bus-width, so spi-nor never has to set the QE bit */
++	flash@0 {
++		compatible = "jedec,spi-nor";
++		reg = <0>;
++		spi-max-frequency = <12500000>;
++		spi-cpol;
++		spi-cpha;
++
++		/* Stock layout (mtdparts of the stock environment). Read-only except cfg:
++		 * the stock config there is replaced by /config only through us24-persist
++		 * (backup, hash check, then format). Never write the others. */
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			partition@0 {
++				label = "u-boot";
++				reg = <0x0 0xc0000>;
++				read-only;
++			};
++
++			partition@c0000 {
++				label = "u-boot-env";
++				reg = <0xc0000 0x10000>;
++				read-only;
++			};
++
++			partition@d0000 {
++				label = "shmoo";
++				reg = <0xd0000 0x10000>;
++				read-only;
++			};
++
++			partition@e0000 {
++				label = "kernel0";
++				reg = <0xe0000 0xf00000>;
++				read-only;
++			};
++
++			partition@fe0000 {
++				label = "kernel1";
++				reg = <0xfe0000 0xf10000>;
++				read-only;
++			};
++
++			partition@1ef0000 {
++				label = "cfg";
++				reg = <0x1ef0000 0x100000>;
++			};
++
++			partition@1ff0000 {
++				label = "EEPROM";
++				reg = <0x1ff0000 0x10000>;
++				read-only;
++			};
++		};
++	};
++};
+-- 
+2.39.0
+

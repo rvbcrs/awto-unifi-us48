@@ -1,0 +1,21 @@
+#!/bin/sh
+# udhcpc event script (the busybox default -s): the lease's address, default route and DNS servers on $interface.
+# Used by us24-bringup IP=dhcp. A renew that keeps the address changes nothing, so the inform connection stays up.
+# udhcpc formats ip/mask/router/dns itself (dotted quads, prefix length); SANITIZEOPT cleans the string options.
+case $1 in
+deconfig)
+	ip -4 addr flush dev "$interface"
+	ip link set "$interface" up ;;
+bound | renew)
+	[ "$1" = renew ] && ip -4 addr show dev "$interface" | grep -q " inet $ip/${mask:-24} " && exit 0
+	ip -4 addr flush dev "$interface"
+	ip addr add "$ip/${mask:-24}" dev "$interface"
+	if [ -n "$router" ]; then
+		ip route del default dev "$interface" 2>/dev/null
+		set -- $router
+		ip route add default via "$1" dev "$interface"
+	fi
+	[ -n "$dns" ] && printf 'nameserver %s\n' $dns > /etc/resolv.conf
+	logger -t udhcpc "$interface $ip/${mask:-24} router ${router:-none} dns ${dns:-none}" ;;
+esac
+exit 0

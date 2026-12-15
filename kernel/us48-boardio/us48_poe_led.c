@@ -36,6 +36,7 @@ static bool sent_ok[NCARD];		/* false = unknown (probe, failed write): next flus
 static unsigned int frame_errs;
 static struct poe_led *leds;
 static struct platform_device *pdev;
+static unsigned int nport = NPORT;	/* us48_boardio_ncards() x PER_CARD at attach: 24 on a one-chip board */
 
 /* port i of the card -> byte i>>2, bits 7-2(i&3) : 6-2(i&3) (docs/board.md, masks fc f3 cf 3f at 0x15a3818) */
 static void frame_build(int card, u8 *buf)
@@ -93,13 +94,13 @@ static ssize_t poe_pattern_show(struct device *dev, struct device_attribute *a, 
 	int i, len = 0;
 
 	mutex_lock(&poe_lock);
-	for (i = 0; i < NPORT; i++)
+	for (i = 0; i < nport; i++)
 		len += sysfs_emit_at(buf, len, "%u", val[i]);
 	mutex_unlock(&poe_lock);
 	return len + sysfs_emit_at(buf, len, "\n");
 }
 
-/* "off", or 48 digits 0-2 in front order 1..48 (whitespace ignored) */
+/* "off", or one digit 0-2 per port (48, or 24 on a one-chip board) in front order (whitespace ignored) */
 static ssize_t poe_pattern_store(struct device *dev, struct device_attribute *a, const char *buf, size_t len)
 {
 	u8 next[NPORT] = {};
@@ -109,17 +110,17 @@ static ssize_t poe_pattern_store(struct device *dev, struct device_attribute *a,
 		for (i = 0; i < len; i++) {
 			if (isspace(buf[i]))
 				continue;
-			if (k >= NPORT || buf[i] < '0' || buf[i] > '0' + VAL_MAX)
+			if (k >= nport || buf[i] < '0' || buf[i] > '0' + VAL_MAX)
 				return -EINVAL;
 			next[k++] = buf[i] - '0';
 		}
-		if (k != NPORT)
+		if (k != nport)
 			return -EINVAL;
 	}
 	mutex_lock(&poe_lock);
 	memcpy(val, next, sizeof(val));
 	ret = flush(0);
-	i = flush(1);
+	i = nport > PER_CARD ? flush(1) : 0;
 	mutex_unlock(&poe_lock);
 	return ret ?: i ?: len;
 }
@@ -143,7 +144,7 @@ static void poe_leds_detach(void *data)
 {
 	int i;
 
-	for (i = 0; i < NPORT; i++)
+	for (i = 0; i < nport; i++)
 		if (leds[i].registered)
 			led_classdev_unregister(&leds[i].cdev);	/* off: field 0, one frame per card at most */
 	kfree(leds);
@@ -159,10 +160,11 @@ int us48_poe_leds_attach(struct device *dev)
 	int i, ret;
 
 	mutex_lock(&poe_lock);
+	nport = us48_boardio_ncards() * PER_CARD;
 	memset(val, 0, sizeof(val));
 	memset(sent_ok, 0, sizeof(sent_ok));
 	ret = flush(0);
-	i = flush(1);
+	i = nport > PER_CARD ? flush(1) : 0;
 	mutex_unlock(&poe_lock);
 	if (ret || i)
 		dev_warn(dev, "PoE LED zero frames failed (%d, %d), retried on the next change\n", ret, i);
@@ -180,7 +182,7 @@ int us48_poe_leds_attach(struct device *dev)
 		leds = NULL;
 		return dev_err_probe(dev, ret, "us48-board-io device\n");
 	}
-	for (i = 0; i < NPORT; i++) {
+	for (i = 0; i < nport; i++) {
 		struct poe_led *l = &leds[i];
 
 		l->idx = i;

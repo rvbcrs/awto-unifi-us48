@@ -65,6 +65,36 @@
 	{ .name = "ge47", .vid = 4087, .front = 47, .lport = 24, .phys = 24, .lane = 6, .copper = true, .blk = 4, .phy = 0x1a, .external_phy = true }, \
 	{ .name = "ge48", .vid = 4088, .front = 48, .lport = 25, .phys = 25, .lane = 7, .copper = true, .blk = 4, .phy = 0x1b, .external_phy = true }
 
+/* hwdb/board/us24/ports.toml */
+
+#define US24_PORTS_UNIT0 \
+	{ .name = "xe25", .vid = 4065, .front = 25, .lport = 26, .phys = 26, .lane = 0, .max_speed = 1000 }, \
+	{ .name = "xe26", .vid = 4066, .front = 26, .lport = 27, .phys = 28, .lane = 2, .max_speed = 1000 }, \
+	{ .name = "ge1", .vid = 4041, .front = 1, .lport = 2, .phys = 9, .lane = 7, .copper = true, .blk = 2, .phy = 0x09 }, \
+	{ .name = "ge2", .vid = 4042, .front = 2, .lport = 3, .phys = 8, .lane = 6, .copper = true, .blk = 2, .phy = 0x08 }, \
+	{ .name = "ge3", .vid = 4043, .front = 3, .lport = 4, .phys = 7, .lane = 5, .copper = true, .blk = 2, .phy = 0x07 }, \
+	{ .name = "ge4", .vid = 4044, .front = 4, .lport = 5, .phys = 6, .lane = 4, .copper = true, .blk = 2, .phy = 0x06 }, \
+	{ .name = "ge5", .vid = 4045, .front = 5, .lport = 6, .phys = 5, .lane = 3, .copper = true, .blk = 2, .phy = 0x04 }, \
+	{ .name = "ge6", .vid = 4046, .front = 6, .lport = 7, .phys = 4, .lane = 2, .copper = true, .blk = 2, .phy = 0x03 }, \
+	{ .name = "ge7", .vid = 4047, .front = 7, .lport = 8, .phys = 3, .lane = 1, .copper = true, .blk = 2, .phy = 0x02 }, \
+	{ .name = "ge8", .vid = 4048, .front = 8, .lport = 9, .phys = 2, .lane = 0, .copper = true, .blk = 2, .phy = 0x01 }, \
+	{ .name = "ge9", .vid = 4049, .front = 9, .lport = 10, .phys = 10, .lane = 0, .copper = true, .blk = 3, .phy = 0x0b }, \
+	{ .name = "ge10", .vid = 4050, .front = 10, .lport = 11, .phys = 11, .lane = 1, .copper = true, .blk = 3, .phy = 0x0c }, \
+	{ .name = "ge11", .vid = 4051, .front = 11, .lport = 12, .phys = 12, .lane = 2, .copper = true, .blk = 3, .phy = 0x0d }, \
+	{ .name = "ge12", .vid = 4052, .front = 12, .lport = 13, .phys = 13, .lane = 3, .copper = true, .blk = 3, .phy = 0x0e }, \
+	{ .name = "ge13", .vid = 4053, .front = 13, .lport = 14, .phys = 14, .lane = 4, .copper = true, .blk = 3, .phy = 0x10 }, \
+	{ .name = "ge14", .vid = 4054, .front = 14, .lport = 15, .phys = 15, .lane = 5, .copper = true, .blk = 3, .phy = 0x11 }, \
+	{ .name = "ge15", .vid = 4055, .front = 15, .lport = 16, .phys = 16, .lane = 6, .copper = true, .blk = 3, .phy = 0x12 }, \
+	{ .name = "ge16", .vid = 4056, .front = 16, .lport = 17, .phys = 17, .lane = 7, .copper = true, .blk = 3, .phy = 0x13 }, \
+	{ .name = "ge17", .vid = 4057, .front = 17, .lport = 18, .phys = 18, .lane = 0, .copper = true, .blk = 4, .phy = 0x14, .external_phy = true }, \
+	{ .name = "ge18", .vid = 4058, .front = 18, .lport = 19, .phys = 19, .lane = 1, .copper = true, .blk = 4, .phy = 0x15, .external_phy = true }, \
+	{ .name = "ge19", .vid = 4059, .front = 19, .lport = 20, .phys = 20, .lane = 2, .copper = true, .blk = 4, .phy = 0x16, .external_phy = true }, \
+	{ .name = "ge20", .vid = 4060, .front = 20, .lport = 21, .phys = 21, .lane = 3, .copper = true, .blk = 4, .phy = 0x17, .external_phy = true }, \
+	{ .name = "ge21", .vid = 4061, .front = 21, .lport = 22, .phys = 22, .lane = 4, .copper = true, .blk = 4, .phy = 0x18, .external_phy = true }, \
+	{ .name = "ge22", .vid = 4062, .front = 22, .lport = 23, .phys = 23, .lane = 5, .copper = true, .blk = 4, .phy = 0x19, .external_phy = true }, \
+	{ .name = "ge23", .vid = 4063, .front = 23, .lport = 24, .phys = 24, .lane = 6, .copper = true, .blk = 4, .phy = 0x1a, .external_phy = true }, \
+	{ .name = "ge24", .vid = 4064, .front = 24, .lport = 25, .phys = 25, .lane = 7, .copper = true, .blk = 4, .phy = 0x1b, .external_phy = true }
+
 /* Driver MAC = US48_MAC_PREFIX, front (ports.toml mac_prefix) */
 #define US48_MAC_PREFIX 0x02, 0x75, 0x73, 0x34, 0x38
 

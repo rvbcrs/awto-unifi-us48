@@ -365,13 +365,23 @@ def port_cfg(db, p):
         p["linux"], vid, p["front"], p["logical"], p["phys"], lane, pol, cap)
 
 
+def ports_macro(db, name, unit):
+    rows = [p for p in db.ports if p["unit"] == unit and p["front"] and (p["phy"] in ("gphy", "octal") or "linux" in p)]
+    rows.sort(key=lambda p: (p["phy"] in ("gphy", "octal"), p["front"]))
+    return (["", "#define %s \\" % name] + ["\t%s, \\" % port_cfg(db, p) for p in rows[:-1]] +
+            ["\t%s" % port_cfg(db, rows[-1])])
+
+
 def gen_ports_c(db):
     o = ["/* %s */" % HDR, "#ifndef US48_PORTS_H", "#define US48_PORTS_H", "", PORTS_H_DOC]
     for unit in (0, 1):
-        rows = [p for p in db.ports if p["unit"] == unit and p["front"] and (p["phy"] in ("gphy", "octal") or "linux" in p)]
-        rows.sort(key=lambda p: (p["phy"] in ("gphy", "octal"), p["front"]))
-        o += ["", "#define US48_PORTS_UNIT%d \\" % unit]
-        o += ["\t%s, \\" % port_cfg(db, p) for p in rows[:-1]] + ["\t%s" % port_cfg(db, rows[-1])]
+        o += ports_macro(db, "US48_PORTS_UNIT%d" % unit, unit)
+    # Other boards: hwdb/board/<board>/ports.toml (not merged by hwdb.load), one chip -> <BOARD>_PORTS_UNIT0; VID plan from db
+    for path in sorted((ROOT / "hwdb/board").glob("*/ports.toml")):
+        b = hwdb.Db()
+        b.load_toml(path)
+        b.consts = db.consts
+        o += ["", "/* %s */" % path.relative_to(ROOT)] + ports_macro(b, "%s_PORTS_UNIT0" % ident(path.parent.name), 0)
     o += ["", "/* Driver MAC = US48_MAC_PREFIX, front (ports.toml mac_prefix) */",
           "#define US48_MAC_PREFIX %s" % ", ".join("0x" + b for b in db.mac_prefix.split(":"))]
     o += ["", "#endif /* US48_PORTS_H */"]

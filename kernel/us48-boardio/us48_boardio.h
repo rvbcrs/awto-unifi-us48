@@ -20,6 +20,7 @@ enum us48_mspi_chain {
 int us48_boardio_attach(struct spi_device *spi);
 int us48_mspi_frame(enum us48_mspi_chain ch, const u8 *buf, size_t len);
 int us48_poe_leds_attach(struct device *dev);
+unsigned int us48_boardio_ncards(void);	/* PoE cards = select pins: 2 (US-48-500W) or 1 (US-24-250W) */
 
 /* Frame state of the two (1,x) chains is owned here: byte 0 = fan level (bits 5:4), bytes 1..6 = 2-bit PoE mode field per port */
 #define US48_POE_FIELD_NONE	0

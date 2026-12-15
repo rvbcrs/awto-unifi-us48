@@ -1,0 +1,53 @@
+#!/bin/sh
+# Identity of this unit from its EEPROM flash partition, read only. Layout as stock ubnthal.ko reads it
+# (UnifiFW docs/UBNTHAL_LIBUBNT_FINDINGS.md A.2/A.3): MAC0 @0x00, sysid BE16 @0x0c, vendor BE16 @0x0e (0x0777),
+# BOM BE32 @0x10 (board revision = byte 0x13), manufacturer id BE16 @0xa002, hash seed 8 bytes @0xe040.
+# serial = MAC0; hashid / anonid = SHA-256(MAC0 || seed), cut as ubnthal does.
+#   board-id [file]    default: the mtd partition named EEPROM; a 32 MiB flash dump is read at 0x1ff0000
+# Prints BOARD_* shell assignments (eval "$(board-id)"). Exit 1 with nothing on stdout when the data is not a valid
+# Ubiquiti EEPROM: no identity is ever made up or taken from another unit.
+F=$1
+if [ -z "$F" ]; then
+	m=$(grep '"EEPROM"' /proc/mtd | cut -d: -f1)
+	[ -n "$m" ] || { echo "board-id: no EEPROM partition in /proc/mtd" >&2; exit 1; }
+	F=/dev/$m
+fi
+[ -r "$F" ] || { echo "board-id: cannot read $F" >&2; exit 1; }
+B=0
+[ "$(wc -c < "$F")" -eq 33554432 ] && B=$((0x1ff0000))
+
+hx() { xxd -p -s $((B + $1)) -l "$2" "$F" | tr -d '\n'; }	# offset, length -> lower-case hex
+
+vendor=$(hx 0x0e 2)
+[ "$vendor" = 0777 ] || { echo "board-id: vendor id 0x$vendor at 0x0e is not 0x0777: no valid EEPROM" >&2; exit 1; }
+mac=$(hx 0x00 6)
+case $mac in
+000000000000|ffffffffffff) echo "board-id: MAC0 is $mac: no valid EEPROM" >&2; exit 1 ;;
+esac
+sysid=$(hx 0x0c 2)
+bom=$(hx 0x10 4)
+case $sysid in
+eb31) model=US24P250 display=US-24-250W ;;
+eb62) model=US48P500 display=US-48-500W ;;
+*) model= display= ;;
+esac
+# The hardware is what the device tree says; an edited sysid (UnifiFW BOARD-1: eb31 -> eb30) is reported, not corrected
+dt=$( (tr '\0' '\n' < /proc/device-tree/compatible) 2>/dev/null | head -n 1)
+case "$dt:$sysid" in
+ubnt,unifi-us-24-250w:eb31|ubnt,unifi-us-48-500w:eb62|:*) ;;
+*) echo "board-id: EEPROM sysid 0x$sysid does not match the device tree ($dt): edited EEPROM?" >&2 ;;
+esac
+d=$( { dd if="$F" bs=1 skip=$B count=6; dd if="$F" bs=1 skip=$((B + 0xe040)) count=8; } 2>/dev/null | sha256sum | cut -c1-64)
+c() { echo "$d" | cut -c$(($1 * 2 + 1))-$(($2 * 2)); }	# digest bytes [from, to)
+n24=$(c 24 25)
+
+echo "BOARD_MAC=$(echo "$mac" | sed 's/../&:/g; s/:$//')"
+echo "BOARD_SERIAL=$(echo "$mac" | tr a-f A-F)"
+echo "BOARD_SYSID=0x$sysid"
+echo "BOARD_MODEL=$model"
+echo "BOARD_MODEL_DISPLAY=$display"
+echo "BOARD_BOM=0x$bom"
+echo "BOARD_REV=$((0x$(echo "$bom" | cut -c7-8)))"
+echo "BOARD_MANUFID=0x$(hx 0xa002 2)"
+echo "BOARD_HASHID=$(c 24 32)"
+echo "BOARD_ANONID=$(c 17 21)-$(c 21 23)-4$(c 23 24)$(echo "$n24" | cut -c1)-8$(echo "$n24" | cut -c2)$(c 25 26)-$(c 26 32)"

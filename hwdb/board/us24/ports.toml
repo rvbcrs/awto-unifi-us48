@@ -1,0 +1,395 @@
+# US-24-250W front-panel port map: one BCM53344 (unit 0 only), fronts 1-24 copper + 25/26 SFP (1G cages).
+# Same schema as hwdb/board/ports.toml; read only by scripts/hwdb_gen.py ports_c (-> US24_PORTS_UNIT0), not by hwdb.load().
+# Every row conf = "I": inferred from the stock config, not yet checked on a US-24 (PHY IDs, jack order, SFP link).
+# No tx_polarity on the SFP rows: the US-48 xe51 flip is a 10G finding (#78) and these cages run 1000BASE-X.
+
+[[port]]
+front = 1
+id = "f1"
+label = "RJ45 1"
+unit = 0
+logical = 2
+phys = 9
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x9
+lane = "QSGMII0 lane 7"
+sdk = "ge0"
+role = "management"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 2
+id = "f2"
+label = "RJ45 2"
+unit = 0
+logical = 3
+phys = 8
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x8
+lane = "QSGMII0 lane 6"
+sdk = "ge1"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 3
+id = "f3"
+label = "RJ45 3"
+unit = 0
+logical = 4
+phys = 7
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x7
+lane = "QSGMII0 lane 5"
+sdk = "ge2"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 4
+id = "f4"
+label = "RJ45 4"
+unit = 0
+logical = 5
+phys = 6
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x6
+lane = "QSGMII0 lane 4"
+sdk = "ge3"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 5
+id = "f5"
+label = "RJ45 5"
+unit = 0
+logical = 6
+phys = 5
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x4
+lane = "QSGMII0 lane 3"
+sdk = "ge4"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 6
+id = "f6"
+label = "RJ45 6"
+unit = 0
+logical = 7
+phys = 4
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x3
+lane = "QSGMII0 lane 2"
+sdk = "ge5"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 7
+id = "f7"
+label = "RJ45 7"
+unit = 0
+logical = 8
+phys = 3
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x2
+lane = "QSGMII0 lane 1"
+sdk = "ge6"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 8
+id = "f8"
+label = "RJ45 8"
+unit = 0
+logical = 9
+phys = 2
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x1
+lane = "QSGMII0 lane 0"
+sdk = "ge7"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 9
+id = "f9"
+label = "RJ45 9"
+unit = 0
+logical = 10
+phys = 10
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0xb
+lane = "QSGMII1 lane 0"
+sdk = "ge8"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 10
+id = "f10"
+label = "RJ45 10"
+unit = 0
+logical = 11
+phys = 11
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0xc
+lane = "QSGMII1 lane 1"
+sdk = "ge9"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 11
+id = "f11"
+label = "RJ45 11"
+unit = 0
+logical = 12
+phys = 12
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0xd
+lane = "QSGMII1 lane 2"
+sdk = "ge10"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 12
+id = "f12"
+label = "RJ45 12"
+unit = 0
+logical = 13
+phys = 13
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0xe
+lane = "QSGMII1 lane 3"
+sdk = "ge11"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 13
+id = "f13"
+label = "RJ45 13"
+unit = 0
+logical = 14
+phys = 14
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x10
+lane = "QSGMII1 lane 4"
+sdk = "ge12"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 14
+id = "f14"
+label = "RJ45 14"
+unit = 0
+logical = 15
+phys = 15
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x11
+lane = "QSGMII1 lane 5"
+sdk = "ge13"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 15
+id = "f15"
+label = "RJ45 15"
+unit = 0
+logical = 16
+phys = 16
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x12
+lane = "QSGMII1 lane 6"
+sdk = "ge14"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 16
+id = "f16"
+label = "RJ45 16"
+unit = 0
+logical = 17
+phys = 17
+phy = "gphy"
+phy_bus = "int0"
+phy_addr = 0x13
+lane = "QSGMII1 lane 7"
+sdk = "ge15"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 17
+id = "f17"
+label = "RJ45 17"
+unit = 0
+logical = 18
+phys = 18
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x14
+lane = "QSGMII2 lane 0"
+sdk = "ge16"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 18
+id = "f18"
+label = "RJ45 18"
+unit = 0
+logical = 19
+phys = 19
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x15
+lane = "QSGMII2 lane 1"
+sdk = "ge17"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 19
+id = "f19"
+label = "RJ45 19"
+unit = 0
+logical = 20
+phys = 20
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x16
+lane = "QSGMII2 lane 2"
+sdk = "ge18"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 20
+id = "f20"
+label = "RJ45 20"
+unit = 0
+logical = 21
+phys = 21
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x17
+lane = "QSGMII2 lane 3"
+sdk = "ge19"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 21
+id = "f21"
+label = "RJ45 21"
+unit = 0
+logical = 22
+phys = 22
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x18
+lane = "QSGMII2 lane 4"
+sdk = "ge20"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 22
+id = "f22"
+label = "RJ45 22"
+unit = 0
+logical = 23
+phys = 23
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x19
+lane = "QSGMII2 lane 5"
+sdk = "ge21"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 23
+id = "f23"
+label = "RJ45 23"
+unit = 0
+logical = 24
+phys = 24
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x1a
+lane = "QSGMII2 lane 6"
+sdk = "ge22"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 24
+id = "f24"
+label = "RJ45 24"
+unit = 0
+logical = 25
+phys = 25
+phy = "octal"
+phy_bus = "ext0"
+phy_addr = 0x1b
+lane = "QSGMII2 lane 7"
+sdk = "ge23"
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 25
+id = "f25"
+label = "SFP 1"
+unit = 0
+logical = 26
+phys = 26
+phy = "none"
+lane = "TSC lane 0"
+sdk = "ge24"
+linux = "xe25"
+speed_cap = 1000
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"
+
+[[port]]
+front = 26
+id = "f26"
+label = "SFP 2"
+unit = 0
+logical = 27
+phys = 28
+phy = "none"
+lane = "TSC lane 2"
+sdk = "ge25"
+linux = "xe26"
+speed_cap = 1000
+src = "UnifiFW docs/SWITCHDRVR_FINDINGS.md s3-4: stock switchdrvr 7.1.26 sets the same SDK properties for US-24-250W (unit type b3440003) as for US-48-500W unit 0 (bcm5615x_config=10, phy_port_primary_and_offset_2..25, port_phy_addr_18..25), same p2l table; row values copied from hwdb/board/ports.toml unit 0"
+conf = "I"

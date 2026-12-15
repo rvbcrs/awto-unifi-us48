@@ -20,7 +20,8 @@ static const struct { u8 a, b, len; } chains[US48_MSPI_NCHAIN] = {
 
 struct boardio {
 	struct spi_device *spi;
-	struct gpio_desc *sel[2];	/* A, B */
+	struct gpio_desc *sel[2];	/* A, B; no B = one-chip board (US-24-250W): only the (x,0) chains exist */
+	unsigned int ncards;		/* 2 with pin B, else 1 */
 };
 
 static DEFINE_MUTEX(bio_lock);		/* stock: semaphore around pin set + transfer (0x5e5d60) */
@@ -50,7 +51,7 @@ static int test_bits_set(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 	mutex_lock(&bio_lock);
 	test_bits = v;
-	for (g = 0; g < 2 && !ret; g++) {
+	for (g = 0; g < (bio ? bio->ncards : 2) && !ret; g++) {
 		fan_shadow[g][0] = (fan_shadow[g][0] & 0x30) | v;
 		ret = bio ? fan_shadow_send(g) : 0;
 	}
@@ -87,8 +88,10 @@ static int frame_locked(enum us48_mspi_chain ch, const u8 *buf, size_t len)
 		return -EINVAL;
 	if (!bio)
 		return -ENODEV;
+	if (chains[ch].b >= bio->ncards)	/* (x,1) chain on a one-chip board */
+		return -ENODEV;
 	ret = sel_set(bio, 0, chains[ch].a);
-	ret = ret ?: sel_set(bio, 1, chains[ch].b);
+	ret = ret ?: (bio->sel[1] ? sel_set(bio, 1, chains[ch].b) : 0);
 	if (ret) {
 		dev_err_ratelimited(&bio->spi->dev, "chain (%u,%u): select pins not set (%d), frame not sent\n",
 				    chains[ch].a, chains[ch].b, ret);
@@ -121,7 +124,7 @@ int us48_boardio_fan_level(unsigned int level)
 	if (level > 3)
 		return -EINVAL;
 	mutex_lock(&bio_lock);
-	for (g = 0; g < 2 && !ret; g++) {
+	for (g = 0; g < (bio ? bio->ncards : 2) && !ret; g++) {
 		fan_shadow[g][0] = (level << 4) | test_bits;
 		ret = fan_shadow_send(g);
 	}
@@ -136,7 +139,7 @@ int us48_boardio_poe_field(unsigned int port, unsigned int field)
 	u8 *byte;
 	int ret;
 
-	if (port >= 2 * NPORT_CHAIN || field > US48_POE_FIELD_8023)
+	if (port >= us48_boardio_ncards() * NPORT_CHAIN || field > US48_POE_FIELD_8023)
 		return -EINVAL;
 	mutex_lock(&bio_lock);
 	byte = &fan_shadow[g][1 + (p >> 2)];
@@ -152,7 +155,7 @@ int us48_boardio_poe_field_get(unsigned int port)
 	unsigned int g = port / NPORT_CHAIN, p = port % NPORT_CHAIN;
 	int v;
 
-	if (port >= 2 * NPORT_CHAIN)
+	if (port >= us48_boardio_ncards() * NPORT_CHAIN)
 		return -EINVAL;
 	mutex_lock(&bio_lock);
 	v = (fan_shadow[g][1 + (p >> 2)] >> (6 - 2 * (p & 3))) & 3;
@@ -160,6 +163,18 @@ int us48_boardio_poe_field_get(unsigned int port)
 	return v;
 }
 EXPORT_SYMBOL_GPL(us48_boardio_poe_field_get);
+
+/* PoE cards (24 ports each) the board IO drives: 2 with select pin B, 1 without; 2 before attach (callers bound ports) */
+unsigned int us48_boardio_ncards(void)
+{
+	unsigned int n;
+
+	mutex_lock(&bio_lock);
+	n = bio ? bio->ncards : 2;
+	mutex_unlock(&bio_lock);
+	return n;
+}
+EXPORT_SYMBOL_GPL(us48_boardio_ncards);
 
 static void bio_detach(void *data)
 {
@@ -185,9 +200,11 @@ int us48_boardio_attach(struct spi_device *spi)
 	b->sel[0] = devm_gpiod_get_index(dev, "select", 0, GPIOD_OUT_HIGH);
 	if (IS_ERR(b->sel[0]))
 		return dev_err_probe(dev, PTR_ERR(b->sel[0]), "select A\n");
-	b->sel[1] = devm_gpiod_get_index(dev, "select", 1, GPIOD_OUT_LOW);
+	/* stock on a one-chip board: chain select = unit 0 GP0 only (UnifiFW docs/SWITCHDRVR_FINDINGS.md 6.3) */
+	b->sel[1] = devm_gpiod_get_index_optional(dev, "select", 1, GPIOD_OUT_LOW);
 	if (IS_ERR(b->sel[1]))
 		return dev_err_probe(dev, PTR_ERR(b->sel[1]), "select B\n");
+	b->ncards = b->sel[1] ? 2 : 1;
 	spi->mode = SPI_MODE_3;	/* stock soc_mspi_config: CPOL 1, CPHA 1, 8 bit */
 	spi->bits_per_word = 8;
 	ret = spi_setup(spi);

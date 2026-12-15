@@ -1381,17 +1381,34 @@ static int bcm_fw_wait(struct bcm59111 *b)
 }
 
 /*
- * Broadcast download as stock (`0x1087ad0`, docs/poe.md 4): PCA9548 channels 4+5 together (0x30), the same 512 blocks to
- * address 0x30, then 0x70 <- 0x40. All chips behind the mux get the image at once. Runs on the root adapter under its
- * root lock, so no other transfer can change the mux selection in between; the mux is deselected at the end.
+ * Broadcast download as stock (`0x1087ad0`, docs/poe.md 4): every PCA9548 channel that holds a PoE card at once, the same
+ * 512 blocks to address 0x30, then 0x70 <- 0x40. All chips behind the mux get the image at once. Runs on the root adapter
+ * under its root lock, so no other transfer can change the mux selection in between; the mux is deselected at the end.
  * The chips are reset first (fw_reset or cold boot); each chip's probe then waits for its own 0x75 (bcm_pse_init).
+ * Channels from the DT (the mux channel node of each brcm,bcm59111): US-48-500W 4+5 = 0x30; US-24-250W 4 = 0x10, which is
+ * also stock's value for that board (UnifiFW docs/SWITCHDRVR_FINDINGS.md 5: model index 5-9 -> 0x10).
  */
 #define MUX_ADDR	0x70
-#define MUX_BOTH_CARDS	0x30
 #define BCAST_ADDR	0x30
 static unsigned long bcast_pending;	/* chips (bit n = PoE-(n+1)) loaded by the broadcast, not yet probed; bcast_lock */
 static bool bcast_tried;
 static DEFINE_MUTEX(bcast_lock);
+
+static u8 bcm_bcast_channels(void)
+{
+	struct device_node *np;
+	u8 sel = 0;
+	u32 ch;
+
+	for_each_compatible_node(np, NULL, "brcm,bcm59111") {
+		struct device_node *bus = of_get_parent(np);
+
+		if (bus && !of_property_read_u32(bus, "reg", &ch) && ch < 8)
+			sel |= BIT(ch);
+		of_node_put(bus);
+	}
+	return sel;
+}
 
 static int bcm_fw_load_bcast(struct bcm59111 *b)
 {
@@ -1399,13 +1416,15 @@ static int bcm_fw_load_bcast(struct bcm59111 *b)
 	struct i2c_adapter *root = i2c_parent_is_i2c_adapter(b->client->adapter);
 	const struct firmware *fw;
 	u8 blk[4 + FW_BLOCK] = { REG_FW_DWN, FW_START };
-	u8 sel = MUX_BOTH_CARDS, stop[2] = { REG_FW_DWN, FW_FORCE_CRC }, off0 = 0;
+	u8 sel = bcm_bcast_channels(), stop[2] = { REG_FW_DWN, FW_FORCE_CRC }, off0 = 0;
 	struct i2c_msg m = { .addr = MUX_ADDR, .flags = 0, .len = 1, .buf = &sel };
 	unsigned int off;
 	int ret;
 
 	if (!root || !i2c_check_functionality(root, I2C_FUNC_I2C))
 		return dev_err_probe(dev, -EOPNOTSUPP, "no root adapter for the broadcast load\n");
+	if (!sel)
+		return dev_err_probe(dev, -ENODEV, "no PoE mux channel in the DT for the broadcast load\n");
 	ret = bcm_fw_get(b, &fw);
 	if (ret)
 		return ret;

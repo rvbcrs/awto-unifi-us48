@@ -1,0 +1,29 @@
+#!/bin/sh
+# Read-only snapshot of the unit 0 switch-core clock/reset state: TOP block (S-channel blk 16, through us48_cmic's
+# schan parameter) and the CMIC / ChipcommonA GPIO registers (devmem). Same output on a US-24 and a US-48, so two
+# boards running the same image can be diffed. Needs us48_cmic loaded. Writes no register.
+# usage: us48-clksnap [unit]   (default 0; unit 1 = the BCM53346 on a US-48, TOP block only)
+U=${1:-0}
+P=/sys/module/us48_cmic/parameters/schan
+[ -w $P ] || { echo "us48-clksnap: us48_cmic not loaded" >&2; exit 1; }
+set -- \
+	SOFT_RESET 2030400 SOFT_RESET_2 2030800 MISC_CONTROL_1 2031400 MISC_STATUS 2031800 MISC_CONTROL_3 2079a00 \
+	PLL_BYP_REFCLK 2034000 QSGMII2X_CTRL 2033400 QGPHY_CTRL_0 2033800 QGPHY_CTRL_1 2033c00 \
+	XG_PLL0_CTRL_0 2042000 XG_PLL0_CTRL_1 2042400 XG_PLL0_CTRL_2 2042800 XG_PLL0_CTRL_3 2042c00 XG_PLL0_CTRL_4 2043000 \
+	XG_PLL0_STATUS 2043400 \
+	XG_PLL1_CTRL_0 2043800 XG_PLL1_CTRL_1 2043c00 XG_PLL1_CTRL_2 2044000 XG_PLL1_CTRL_3 2044400 XG_PLL1_CTRL_4 2044800 \
+	XG_PLL1_STATUS 2044c00 \
+	XG0_LCPLL_FBDIV_0 207a400 XG0_LCPLL_FBDIV_1 207a800 XG1_LCPLL_FBDIV_0 207ac00 XG1_LCPLL_FBDIV_1 207b000 \
+	TS_PLL_STATUS 204ac00 CORE_PLL_STATUS_1 2040800 L1_RCVD_CLK_VALID_1 204c800
+names= req=
+while [ $# -gt 0 ]; do
+	names="$names $1"
+	req="$req${req:+;}$U rreg 16 $2 1"
+	shift 2
+done
+echo "$req" > $P && cat $P | awk -v n="$names" 'BEGIN { split(n, a, " ") } /^(ok|err|mismatch)/ { i++; print "TOP_" a[i], $NF }'
+[ "$U" = 0 ] || exit 0	# the GPIO blocks below belong to the SoC of unit 0
+for r in CCA_GPIO_DIN:18000060 CCA_GPIO_DOUT:18000064 CCA_GPIO_OUTEN:18000068 CMIC_GP_DATA_IN:48002000 \
+	CMIC_GP_DATA_OUT:48002004 CMIC_GP_OUT_EN:48002008; do
+	echo "${r%%:*} $(devmem 0x${r#*:} 32)"
+done
