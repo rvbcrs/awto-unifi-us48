@@ -14,7 +14,8 @@ Board devices follow the US-48-500W tree for unit 0: fan and board IO on
 the CMIC MSPI, six BCM59111 PoE chips on mux channel 4 with their reset
 line, two LM75 on channel 6 with the quiet-rule thermal zones, the two
 1G SFP cages and the switch ports for us48_cmic. Left out until verified:
-the system LED, the reset button, the PoE INT line, the second RAM bank.
+the system LED, the reset button, the PoE INT line. Both RAM banks
+and the ramoops region match the US-48-500W tree.
 The flash layout is the US-48-500W one: the stock kernel0 range holds
 firmware slots A and B, the trial flag and awto-cfg (/config), the only
 writable partitions; stock stays in kernel1.
@@ -23,8 +24,8 @@ Signed-off-by: TODO
 ---
  .../devicetree/bindings/arm/bcm/brcm,hr2.yaml |   1 +
  arch/arm/boot/dts/broadcom/Makefile           |   1 +
- .../bcm53344-ubnt-unifi-us-24-250w.dts        | 758 ++++++++++++++++++
- 3 files changed, 760 insertions(+)
+ .../bcm53344-ubnt-unifi-us-24-250w.dts        | 776 ++++++++++++++++++
+ 3 files changed, 778 insertions(+)
  create mode 100644 arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
 
 diff --git a/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml b/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml
@@ -56,7 +57,7 @@ new file mode 100644
 index 0000000..b619ec8
 --- /dev/null
 +++ b/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
-@@ -0,0 +1,758 @@
+@@ -0,0 +1,776 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 +/*
 + * DTS for Ubiquiti UniFi Switch 24 PoE 250W (US-24-250W)
@@ -91,13 +92,31 @@ index 0000000..b619ec8
 +	};
 +
 +	/*
-+	 * Low bank only. The stock boot loader loads and runs here, so it
-+	 * exists on every unit; a second bank at 0x68000000 is not verified
-+	 * on this board.
++	 * Two banks, as the stock boot loader passes them (mem=128M@0x0
++	 * mem=128M@0x68000000). The high bank was checked from Linux on a
++	 * board: patterns and a walking address-line test over 128 MiB read
++	 * back, and it does not alias the low bank.
 +	 */
 +	memory@0 {
 +		device_type = "memory";
-+		reg = <0x00000000 0x08000000>;
++		reg = <0x00000000 0x08000000>,
++		      <0x68000000 0x08000000>;
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/* us48-health boot record (pstore pmsg, RAM only): same place as on the US-48-500W */
++		ramoops@6e000000 {
++			compatible = "ramoops";
++			reg = <0x6e000000 0x100000>;
++			no-map;
++			record-size = <0x10000>;
++			console-size = <0x40000>;
++			pmsg-size = <0x40000>;
++		};
 +	};
 +
 +	reboot {
