@@ -43,6 +43,9 @@ from install_from_stock import BLOCK, ENV, SYSID, UBOOT_OK, Refused, env_build, 
 OURS = [("u-boot", 0xC0000), ("u-boot-env", 0x10000), ("shmoo", 0x10000), ("kernel0", 0x700000), ("kernel0b", 0x6F0000),
         ("fwtry", 0x10000), ("awto-cfg", 0x100000), ("kernel1", 0xF10000), ("cfg", 0x100000), ("EEPROM", 0x10000)]
 LOAD, SCRATCH = 0x1000000, 0x2000000
+# First build whose rc.sh leaves awto-cfg alone in a RAM boot. An older one mounts (and when blank formats) that region,
+# which on a stock switch is part of the stock kernel0 slot, before the backup.
+MIN_BUILD = 2612151228
 PROMPT = b"u-boot> "
 
 
@@ -209,6 +212,9 @@ def install(port: str, image: bytes, out: Path, baud: int, work: Path, dry: bool
     name = uimage(image)
     if not name.startswith("US-48 ") or len(image) > 0x6F0000:
         raise Refused(f"image '{name}' is not a US-48 build of this firmware for slot B")
+    build = name.split()[1] if len(name.split()) > 1 else ""
+    if not build.isdigit() or int(build) < MIN_BUILD:
+        raise Refused(f"build '{build}' is older than {MIN_BUILD}: a RAM boot of it would write to flash before the backup")
     con = Console(port, work / "console.log")
     say(f"image '{name}'. Now switch the US-48 off and on again (unplug the power cable, plug it back in)")
     con.catch()

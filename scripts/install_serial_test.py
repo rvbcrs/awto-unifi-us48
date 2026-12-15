@@ -5,14 +5,16 @@ import os
 import pty
 import select
 import shutil
+import struct
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from install_from_stock import Refused  # noqa: E402
-from install_serial import Console, mdump, printenv, ymodem_send  # noqa: E402
+from install_serial import Console, install, mdump, printenv, ymodem_send  # noqa: E402
 
 # md.b and printenv as U-Boot usw-v1.1.4.115 prints them (console log of 2026-12-15)
 MD = """02000000: 27 05 19 56 1b ca 08 e6 6b 20 db bb 00 58 3c 25    '..V....k ...X<%
@@ -56,6 +58,22 @@ try:
 except Refused:
     pass
 print("ok parsers")
+
+
+def uimg(name: bytes) -> bytes:
+    data = b"\0" * 100
+    h = bytearray(struct.pack(">7I", 0x27051956, 0, 0, len(data), 0, 0, zlib.crc32(data)) + b"\0\0\0\0" + name.ljust(32, b"\0"))
+    h[4:8] = struct.pack(">I", zlib.crc32(bytes(h)))
+    return bytes(h) + data
+
+
+for old in (b"US-48 2612151111 7.4.0-rc6-norm", b"US-48 mainline 7.4.0"):  # refused before any port is opened
+    try:
+        install("/nonexistent", uimg(old), Path("/nonexistent"), 115200, Path(tempfile.gettempdir()))
+        raise AssertionError(f"{old} not refused")
+    except Refused as e:
+        assert "older than" in str(e), e
+print("ok minimum build")
 
 
 class Pty:
