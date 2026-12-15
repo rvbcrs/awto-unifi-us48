@@ -1,0 +1,180 @@
+#!/bin/sh
+# inform-status: print the device's JSON object for informd (informd -c, default). Read-only.
+# Sources: EEPROM identity (board-id), sysfs (netdevs, bridge, bcm59111, hwmon, us48_fan), /proc, and the config
+# cfg-apply last applied (port names, autoneg, PoE mode). Leaves out the keys informd adds itself.
+#   R=<root>      prefix for every sysfs/proc path (offline test: scripts/inform_status_test.py)
+#   EEPROM=<file> identity from a file instead of the EEPROM partition (passed to board-id)
+#   CFG=<file>    applied config, default /tmp/system.cfg.applied
+# Board table values: UnifiFW docs/UBNTHAL_LIBUBNT_FINDINGS.md (as tools/inform_agent.py).
+# switch_caps: report only what cfg-apply applies (docs/MCAD_INFORM_PROTOCOL.md 14); keep the two in step.
+# is_uplink: the port the default gateway is behind (route device, else its bridge FDB entry); lldp_table from lldpd
+# (S07us48-lldpd). local_port_name there is the port's name (inferred; stock ubnt_get_lldp_info not traced).
+
+R=${R:-}
+CFG=${CFG:-/tmp/system.cfg.applied}
+# Reported firmware version. UniFi Network 10.0.162 offers an upgrade to every device whose version differs from the newest
+# one it knows for the model (equality, not order: higher versions get a "downgrade" offer too), and auto_upgrade is on by
+# default (03:00); informd refuses those. 7.6.11.17272 is that newest US-24/US-48 version there; it does not change the
+# system_cfg the controller generates (MCAD_INFORM_PROTOCOL.md 15). Our own build is in kernel_version.
+# The controller's target version, learned by informd from its "upgrade" request (fw-version next to the state file), wins
+# over that default: after an update request the controller sees the device at its target and the offer ends. While the
+# update feed has a newer build of this firmware (fw-update poll -> /run/fw-available) the version gets a suffix, so it
+# differs from the target and the controller offers its ordinary "Update" (or runs it at its auto-upgrade hour).
+D=/tmp
+grep -q ' /config jffs2' "$R/proc/mounts" 2>/dev/null && D=/config
+FWV=$(cat "$R$D/fw-version" 2>/dev/null)
+VERSION=${INFORM_VERSION:-${FWV:-7.6.11.17272}}
+[ -e "$R/run/fw-available" ] && VERSION="$VERSION-open.$(cat "$R/etc/fw-build" 2>/dev/null)"
+id=$(board-id ${EEPROM:+"$EEPROM"}) || exit 1
+eval "$id"
+
+case $BOARD_SYSID in	# copper ports, SFP+ ports, SFP ports, PoE budget minus reserve (W)
+0xeb31) GE=24 SFPP=0 SFP=2 POWER=220 ;;
+0xeb62) GE=48 SFPP=2 SFP=2 POWER=436 ;;
+*) echo "inform-status: no board entry for $BOARD_SYSID" >&2; exit 1 ;;
+esac
+case $BOARD_SYSID:$BOARD_REV in	# required_version per board revision (stock board table)
+0xeb31:[0-6]) REQ=3.3.1 ;; 0xeb31:[7-8]) REQ=4.0.72 ;; 0xeb31:*) REQ=4.3.17 ;;
+0xeb62:[0-7]) REQ=3.3.1 ;; *) REQ=4.3.17 ;;
+esac
+
+rd() { V=$2; [ -r "$1" ] && read -r V < "$1" 2>/dev/null; [ -n "$V" ] || V=$2; }	# file, default -> $V, no fork
+net=$R/sys/class/net
+
+# management address: first global IPv4
+set -- $(ip -4 -o addr show scope global 2>/dev/null | awk 'NR == 1 { print $4 }' | tr / ' ')
+IP=${1:-0.0.0.0} PFX=${2:-0}
+
+# uplink port: "default via GW dev DEV"; a bridge as DEV -> the port its FDB has the gateway's MAC on
+set -- $(ip route show default 2>/dev/null)
+UPL=0
+case $5 in
+ge[0-9]* | xe[0-9]*) UPL=${5#??} ;;
+?*)	gw=$(ip neigh show "$3" dev "$5" 2>/dev/null | awk '{ for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1) }')
+	[ -n "$gw" ] && UPL=$(bridge fdb show br "$5" 2>/dev/null | awk -v m="$gw" '$1 == m && $3 ~ /^(ge|xe)[0-9]+$/ { print substr($3, 3); exit }') ;;
+esac
+# LLDP neighbours, one "port<TAB>chassis id<TAB>port id" line each; to awk through ENVIRON (no -v escape processing)
+LLDP=$(lldpcli -f keyvalue show neighbors 2>/dev/null | awk '
+function flush() { if (i ~ /^(ge|xe)[0-9]+$/ && c != "") print substr(i, 3) "\t" c "\t" p }
+{
+	k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1); gsub(/\t/, " ", v); split(k, a, ".")
+	if (a[1] != "lldp") next
+	if (a[3] == "via") { flush(); i = a[2]; c = p = "" }	# each neighbour starts with .via
+	else if (a[3] == "chassis" && a[4] ~ /^(mac|ip|local|ifname|ifalias)$/ && c == "") c = v	# id, keyed by its subtype
+	else if (a[3] == "port" && a[4] ~ /^(mac|ip|local|ifname|ifalias)$/ && p == "") p = v
+}
+END { flush() }')
+export LLDP
+
+rd "$R/proc/uptime" 0; UP=${V%%.*}
+rd "$R/proc/loadavg" "0 0 0"; set -- $V; LA="$1 $2 $3"
+rd "$R/proc/sys/kernel/hostname" ubnt; HOST=$V
+rd "$R/proc/sys/kernel/osrelease" unknown; KVER=$V
+MEM=$(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } /^Buffers:/ { b = $2 } END { print t * 1024, (t - a) * 1024, b * 1024 }' "$R/proc/meminfo" 2>/dev/null)
+
+TEMP=0
+for h in "$R"/sys/class/hwmon/hwmon*; do
+	rd "$h/name" ""
+	case $V in lm75*) ;; *) continue ;; esac	# the hwmon name on hardware is lm75b (national,lm75b)
+	rd "$h/temp1_input" 0
+	[ "$V" -gt "$TEMP" ] && TEMP=$V
+done
+FAN=0
+for d in "$R"/sys/bus/spi/drivers/us48_fan/spi*; do rd "$d/wire_level" 0; FAN=$V; done
+rd "$net/br0/bridge/priority" 32768; PRIO=$V
+
+# PoE chips by label: chip NN carries front ports 4(NN-1)+1..4(NN-1)+4 (bcm59111 bcm_front_port)
+for d in "$R"/sys/bus/i2c/drivers/bcm59111/*-00*; do
+	for l in "$d"/hwmon/hwmon*/temp1_label; do rd "$l" ""; done
+	case $V in PoE-[0-9][0-9]) eval "CHIP_${V#PoE-}=\$d" ;; esac
+done
+
+{
+	n=0
+	while [ $n -lt $((GE + SFPP + SFP)) ]; do
+		n=$((n + 1))
+		if [ $n -le $GE ]; then m=GE i=ge$n; elif [ $n -le $((GE + SFPP)) ]; then m=SFP+ i=xe$n; else m=SFP i=xe$n; fi
+		[ -e "$net/$i" ] || i=ge$n
+		p=$net/$i
+		rd "$p/ifalias" ""; name=$V
+		rd "$p/flags" 0x0; en=$(( V & 1 ))
+		rd "$p/carrier" 0; up=$V
+		rd "$p/speed" 0; sp=$V; [ "$up" = 1 ] && [ "$sp" -gt 0 ] 2>/dev/null || sp=0
+		rd "$p/duplex" unknown; fd=$V
+		rd "$p/brport/state" ""; stp=$V
+		cnt=
+		for k in rx_bytes rx_packets multicast rx_dropped rx_errors tx_bytes tx_packets tx_dropped tx_errors; do
+			rd "$p/statistics/$k" 0; cnt="$cnt	$V"
+		done
+		poe="-	-	-	-	-	-"
+		if [ $m = GE ]; then
+			c=$(((n - 1) / 4 + 1)); [ $c -lt 10 ] && c=0$c
+			eval "d=\${CHIP_$c:-}"
+			k=$(((n - 1) % 4 + 1))
+			if [ -n "$d" ]; then
+				rd "$d/port${k}_enable" 0; pe=$V
+				rd "$d/port${k}_status" "unknown class 0 voltage_uV 0 power_mW 0"; set -- $V
+				poe="1	$pe	$1	$3	$5	$7"
+			else
+				poe="1	0	unknown	0	0	0"
+			fi
+		fi
+		sfp=0
+		[ $m != GE ] && [ -e "$net/$i" ] && ethtool -m "$i" > /dev/null 2>&1 && sfp=1
+		name=${name%%	*}	# a tab would split the record
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s%s\t%s\n' $n $m "$name" $en $up $sp $fd "$stp" $sfp "$cnt" "$poe"
+	done
+} | awk -F '\t' -v cfg="$CFG" -v mac="$BOARD_MAC" -v serial="$BOARD_SERIAL" -v sysid=$((BOARD_SYSID)) \
+	-v model="$BOARD_MODEL" -v display="$BOARD_MODEL_DISPLAY" -v rev="$BOARD_REV" -v bom=$((BOARD_BOM)) -v req="$REQ" \
+	-v manuf=$((BOARD_MANUFID)) -v hashid="$BOARD_HASHID" -v anonid="$BOARD_ANONID" -v version="$VERSION" -v kver="$KVER" \
+	-v host="$HOST" -v up="$UP" -v now="$(date +%s)" -v ip="$IP" -v pfx="$PFX" -v power="$POWER" -v temp="$TEMP" \
+	-v fan="$FAN" -v la="$LA" -v mem="$MEM" -v prio="$PRIO" -v upl="${UPL:-0}" '
+function q(s) { gsub(/["\\]/, "\\\\&", s); gsub(/[\001-\037]/, " ", s); return "\"" s "\"" }	# "\\\\&": same in busybox and BWK awk
+function b(x) { return x ? "true" : "false" }
+function mask(p,   i, m, s) { for (i = 0; i < 4; i++) { m = p >= 8 ? 255 : p <= 0 ? 0 : 256 - 2 ^ (8 - p); p -= 8; s = s (i ? "." : "") m } return s }
+BEGIN {
+	while ((getline l < cfg) > 0) if (match(l, /^switch\.port\.[0-9]+\.(name|autoneg|poe)=/)) { k = substr(l, 1, index(l, "=") - 1); C[k] = substr(l, index(l, "=") + 1) }
+	split(la, L, " "); split(mem, M, " ")
+	stp["0"] = "disabled"; stp["1"] = "listening"; stp["2"] = "learning"; stp["3"] = "forwarding"; stp["4"] = "blocking"
+	caps["GE"] = 1048623; caps["SFP"] = 1048608; caps["SFP+"] = 1048928
+}
+{
+	n = $1; base = "switch.port." n "."
+	name = $3 != "" ? $3 : (((base "name") in C) ? C[base "name"] : "Port " n)
+	st = $8 != "" ? stp[$8] : $5 ? "forwarding" : "disabled"
+	e = "{\"port_idx\":" n ",\"name\":" q(name) ",\"media\":" q($2) ",\"speed_caps\":" caps[$2] ",\"attr_no_edit\":false" \
+	    ",\"enable\":" b($4) ",\"error_disabled\":false,\"up\":" b($5) ",\"autoneg\":" b(C[base "autoneg"] != "disabled") \
+	    ",\"full_duplex\":" b($7 == "full") ",\"speed\":" $6 ",\"flowctrl_tx\":false,\"flowctrl_rx\":false,\"jumbo\":false" \
+	    ",\"is_uplink\":" b(n == upl) ",\"stp_state\":" q(st) ",\"stp_pathcost\":0,\"mac_table_count\":0" \
+	    ",\"rx_bytes\":" $10 ",\"rx_packets\":" $11 ",\"rx_multicast\":" $12 ",\"rx_broadcast\":0,\"rx_dropped\":" $13 ",\"rx_errors\":" $14 \
+	    ",\"tx_bytes\":" $15 ",\"tx_packets\":" $16 ",\"tx_multicast\":0,\"tx_broadcast\":0,\"tx_dropped\":" $17 ",\"tx_errors\":" $18
+	if ($19 == "1") {
+		v = $23 / 1000000; w = $24 / 1000	# $19 PoE port, $20 enable, $21 state, $22 class, $23 uV, $24 mW
+		e = e ",\"port_poe\":true,\"poe_caps\":7,\"poe_mode\":" q(C[base "poe"] == "shutdown" ? "off" : "auto") ",\"poe_enable\":" b($20) \
+		    ",\"poe_good\":" b($21 == "delivering") ",\"poe_voltage\":\"" sprintf("%.2f", v) "\",\"poe_current\":\"" sprintf("%.2f", v > 0 ? w / v * 1000 : 0) \
+		    "\",\"poe_power\":\"" sprintf("%.2f", w) "\",\"poe_class\":" q($21 == "delivering" ? "Class " $22 : "Unknown")
+	} else e = e ",\"port_poe\":false" ($2 != "GE" ? ",\"sfp_found\":" b($9) : "")
+	ports = ports (NR > 1 ? "," : "") e "}"
+	np = n; NM[n] = name
+}
+END {
+	d = int(up / 86400); h = int(up % 86400 / 3600); mi = int(up % 3600 / 60)
+	nl = split(ENVIRON["LLDP"], LL, "\n")
+	for (j = 1; j <= nl; j++) {
+		split(LL[j], f, "\t")
+		if (f[1] in NM) lt = lt (lt != "" ? "," : "") "{\"local_port_idx\":" f[1] ",\"local_port_name\":" q(NM[f[1]]) \
+		    ",\"chassis_id\":" q(f[2]) ",\"port_id\":" q(f[3]) ",\"is_wired\":true}"
+	}
+	printf "{\"mac\":%s,\"serial\":%s,\"sysid\":%d,\"model\":%s,\"model_display\":%s,\"board_rev\":%d,\"bomrev_id\":\"%08x\"", q(mac), q(serial), sysid, q(model), q(display), rev, bom
+	printf ",\"bomrev\":\"113-%05d-%02d\",\"required_version\":%s,\"manufacturer_id\":%d,\"hash_id\":%s,\"anon_id\":%s", int(bom / 256) % 131072, bom % 256, q(req), manuf, q(hashid), q(anonid)
+	printf ",\"reboot_duration\":90,\"upgrade_duration\":230,\"version\":%s,\"architecture\":\"armv7l\",\"kernel_version\":%s", q(version), q(kver)
+	printf ",\"hostname\":%s,\"bootrom_version\":\"unknown\",\"uptime\":%d,\"uptime_str\":\"%dd %dh %dm\",\"time\":%d", q(host), up, d, h, mi, now
+	printf ",\"ip\":%s,\"netmask\":%s,\"discovery_response\":false,\"selfrun_beacon\":false,\"isolated\":false,\"tm_ready\":true", q(ip), q(mask(pfx))
+	printf ",\"dualboot\":true,\"inform_min_interval\":30,\"fw_caps\":2806576677,\"fw2_caps\":0,\"hw_caps\":0"
+	printf ",\"has_fan\":true,\"fan_level\":%d,\"has_temperature\":true,\"general_temperature\":%d,\"overheating\":%s", fan, temp / 1000, b(temp >= 80000)
+	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":0,\"vlan_caps\":6,\"max_mirror_sessions\":0,\"max_aggregate_sessions\":0}", power
+	printf ",\"sys_stats\":{\"loadavg_1\":%s,\"loadavg_5\":%s,\"loadavg_15\":%s,\"mem_total\":%d,\"mem_used\":%d,\"mem_buffer\":%d}", q(L[1]), q(L[2]), q(L[3]), M[1], M[2], M[3]
+	printf ",\"system-stats\":{\"cpu\":%s,\"mem\":%s,\"uptime\":\"%d\"}", q(sprintf("%.1f", L[1] * 100 > 100 ? 100 : L[1] * 100)), q(sprintf("%.1f", M[1] ? M[2] * 100 / M[1] : 0)), up
+	printf ",\"if_table\":[{\"name\":\"eth0\",\"mac\":%s,\"ip\":%s,\"netmask\":%s,\"up\":true,\"speed\":1000,\"full_duplex\":true,\"num_port\":%d}]", q(mac), q(ip), q(mask(pfx)), np
+	printf ",\"port_table\":[%s],\"lldp_table\":[%s],\"stp_priority\":%d,\"root_switch\":%s}\n", ports, lt, prio, q(mac)
+}'

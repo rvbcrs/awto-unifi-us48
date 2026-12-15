@@ -1,0 +1,12 @@
+#!/bin/sh
+# UniFi inform agent (informd). With a stored controller (set-inform, or an adoption) it informs there. Without one it
+# does what a factory-default stock switch does: it informs http://unifi:8080/inform (mcad's built-in default; a UniFi
+# gateway resolves "unifi" to itself), so the switch shows up as pending in the controller and is adopted from there.
+# Where "unifi" does not resolve, nothing is sent: informd keeps trying and logs the failure once.
+# State: /config/informd.state when /config is on flash, so an adoption survives a reboot; else /tmp (lost at reboot).
+# Other controller: set-inform URL. Off: touch /config/informd-off (rm it to turn the agent on again).
+[ -e /config/informd-off ] && exit 0
+S=/tmp/informd.state
+grep -q ' /config jffs2' /proc/mounts 2>/dev/null && S=/config/informd.state
+setsid sh -c "exec informd -s $S -u http://unifi:8080/inform 2>&1 | logger -t informd" < /dev/null > /dev/null 2>&1 &
+echo "informd: started ($S)" > /dev/kmsg

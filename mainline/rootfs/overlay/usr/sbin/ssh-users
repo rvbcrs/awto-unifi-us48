@@ -1,0 +1,21 @@
+#!/bin/sh
+# ssh-users [default]: the password logins in /etc/passwd, as stock UniFi firmware has them.
+#   $U present (cfg-apply wrote the controller's device credentials, users.N of system_cfg): those users.
+#   $U absent (factory default, never adopted, or forgotten): ui/ui and ubnt/ubnt, uid 0 (stock default_bcm5334x.cfg).
+#   "default" (informd after the controller's setdefault): removes $U first.
+# root keeps no password (key only). /etc/passwd is rebuilt from the image's copy (/etc/passwd.image) each run; running
+# sessions are not touched. Run by rc.d/S20dropbear, cfg-apply and informd.
+D=/tmp
+grep -q ' /config jffs2' /proc/mounts 2>/dev/null && D=/config
+U=${U:-$D/ssh-users}
+P=${P:-/etc/passwd}
+[ "$1" = default ] && rm -f "$U"
+[ -e "$P.image" ] || cp -p "$P" "$P.image"
+{
+	cat "$P.image"
+	if [ -e "$U" ]; then
+		cat "$U"
+	else
+		for u in ui ubnt; do echo "$u:$(cryptpw -m sha512 $u):0:0:Administrator:/:/bin/sh"; done
+	fi
+} > "$P.tmp" && mv "$P.tmp" "$P"

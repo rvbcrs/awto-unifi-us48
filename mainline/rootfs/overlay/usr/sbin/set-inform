@@ -1,0 +1,25 @@
+#!/bin/sh
+# set-inform URL: point informd at a UniFi controller and (re)start it, as stock set-inform does.
+# The URL goes into the informd state file; the controller may move it later (mgmt_cfg inform_url).
+# Without set-inform the agent uses the stock default, http://unifi:8080/inform (rc.d/S30informd).
+# State file: /config/informd.state when /config (awto-cfg jffs2) is mounted, so the adoption survives a reboot
+# (rc.d/S30informd starts informd again); else /tmp/informd.state: RAM, and after a reboot an adopted switch gets
+# HTTP 400 from the controller until it is forgotten and adopted again (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 15).
+# An adopted key is kept. For adoption by another controller: rm the state file first.
+# Log: logger tag informd (/tmp/messages).
+STATE=/tmp/informd.state
+grep -q ' /config jffs2' /proc/mounts 2>/dev/null && STATE=/config/informd.state
+case $1 in
+http://?*) ;;
+*) echo "usage: set-inform http://<controller>:8080/inform" >&2; exit 2 ;;
+esac
+case $1 in *[!A-Za-z0-9._:/%-]*) echo "set-inform: unexpected character in $1" >&2; exit 2 ;; esac
+
+killall informd 2>/dev/null
+if grep -q '^url=' "$STATE" 2>/dev/null; then
+	sed -i "s|^url=.*|url=$1|" "$STATE"
+else
+	(umask 077 && echo "url=$1" >> "$STATE")
+fi
+setsid sh -c 'exec informd -s '"$STATE"' 2>&1 | logger -t informd' < /dev/null > /dev/null 2>&1 &
+echo "informd -> $1 (log: /tmp/messages, tag informd)"

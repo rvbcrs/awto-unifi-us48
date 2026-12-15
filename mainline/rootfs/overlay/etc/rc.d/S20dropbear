@@ -1,7 +1,16 @@
 #!/bin/sh
-# ssh: key only (/root/.ssh/authorized_keys). Host key per device in /config (#199), made once; no /config -> new key per boot.
-K=/etc/dropbear/dropbear_ed25519_host_key
-mkdir -p /etc/dropbear
-grep -q ' /config jffs2' /proc/mounts && K=/config/dropbear_ed25519_host_key
-[ -s $K ] || dropbearkey -t ed25519 -f $K > /dev/null 2>&1
-dropbear -r $K -s -g -p 22
+# ssh, as stock UniFi firmware: password logins for the users that ssh-users sets (not adopted: ui/ui and ubnt/ubnt;
+# adopted: the controller's device credentials), keys in /root/.ssh/authorized_keys for root. Owner's choice of
+# 2026-12-15: adoption exactly as stock, and the UniFi controller adopts over SSH (syswrapper.sh set-adopt).
+# Host keys per device in /config (#199), made once; no /config -> new keys per boot. RSA is the one the controller
+# accepts ("ssh-rsa"); its MD5 fingerprint goes to /run/fingerprint, which informd reports while not adopted (stock).
+D=/etc/dropbear
+mkdir -p $D
+grep -q ' /config jffs2' /proc/mounts && D=/config
+for t in rsa ed25519; do
+	[ -s $D/dropbear_${t}_host_key ] || dropbearkey -t $t -f $D/dropbear_${t}_host_key > /dev/null 2>&1
+done
+dropbearkey -y -f $D/dropbear_rsa_host_key | sed -n 's/^ssh-rsa \([^ ]*\).*/\1/p' | base64 -d | md5sum |
+	cut -c1-32 | sed 's/../&:/g; s/:$//' > /run/fingerprint
+ssh-users
+dropbear -r $D/dropbear_rsa_host_key -r $D/dropbear_ed25519_host_key -p 22
