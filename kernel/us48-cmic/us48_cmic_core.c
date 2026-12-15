@@ -570,7 +570,58 @@ static void octal_phy_diag(struct us48_cmic *u, struct bcm_cmic_unit *cu, u8 phy
 		 phy, aux, mode, slave, detect, isolate, dsp, reset);
 }
 
-/* Read both copper MDIO buses. No configuration writes; the shadow/RDB reads write selectors and the RDB mode enter/exit. */
+/* QSGMII65 block register of one lane, as SDK phy_reg_aer_read: AER (0xffde) = lane, reg 0x1f = block, then the register. */
+static int qsgmii65_rd(struct bcm_cmic_unit *cu, bool in, u32 bus, u8 phy, u16 lane, u16 addr, u16 *v)
+{
+	return bcm_cmic_miim_write(cu, in, bus, phy, 0x1f, 0xffd0) ?:
+	       bcm_cmic_miim_write(cu, in, bus, phy, 0x1e, lane) ?:
+	       bcm_cmic_miim_write(cu, in, bus, phy, 0x1f, addr & 0xfff0) ?:
+	       bcm_cmic_miim_read(cu, in, bus, phy, ((addr & 0x8000) >> 11) | (addr & 0xf), v);
+}
+
+/*
+ * Per-lane status of a QSGMII65 SerDes core (ID 0143:bff0, driver-internals 12.2/12.6). Writes only the block and
+ * AER selectors and puts both back; stops unless SERDES_ID0 reports model 7.
+ */
+static void qsgmii65_diag(struct us48_cmic *u, struct bcm_cmic_unit *cu, bool in, u32 bus, u8 phy)
+{
+	static const u16 regs[] = { 0x0000, 0x0001, 0x8001, 0x8050, 0x8067, 0x80b4, 0x80ba, 0x8105, 0x8300, 0x8301,
+				    0x8304, 0x8124 };
+	const char *b = in ? "int" : "ext";
+	u16 blk, aer, id, v[ARRAY_SIZE(regs)];
+	int lane, i, ret;
+
+	ret = bcm_cmic_miim_read(cu, in, bus, phy, 0x1f, &blk);
+	if (ret)
+		goto out;
+	ret = bcm_cmic_miim_write(cu, in, bus, phy, 0x1f, 0xffd0) ?: bcm_cmic_miim_read(cu, in, bus, phy, 0x1e, &aer);
+	if (ret)
+		goto restore_blk;
+	ret = qsgmii65_rd(cu, in, bus, phy, 0, 0x8310, &id);
+	if (!ret && (id & 0x3f) != 7)
+		dev_info(u->dev, "qsgmii65 %s%u %02x: SERDES_ID0 %04x is not model 7, not read\n", b, bus, phy, id);
+	else
+		for (lane = 0; !ret && lane < 8; lane++) {
+			for (i = 0; !ret && i < ARRAY_SIZE(regs); i++)
+				ret = qsgmii65_rd(cu, in, bus, phy, lane, regs[i], &v[i]);
+			if (!ret)
+				dev_info(u->dev, "qsgmii65 %s%u %02x lane %d MIICNTL %04x MIISTAT %04x XGXSSTATUS %04x "
+					 "PLL_STATUS %04x TX_DRIVER %04x RX_SIGDET %04x RX_CTRL_PCIE %04x INDCOMBCTRL %04x "
+					 "1000X1 %04x 1000X2 %04x STATUS1000X1 %04x GP_STATUS1 %04x\n", b, bus, phy, lane,
+					 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
+		}
+	ret = bcm_cmic_miim_write(cu, in, bus, phy, 0x1f, 0xffd0) ?: bcm_cmic_miim_write(cu, in, bus, phy, 0x1e, aer) ?: ret;
+restore_blk:
+	ret = bcm_cmic_miim_write(cu, in, bus, phy, 0x1f, blk) ?: ret;
+out:
+	if (ret)
+		dev_warn(u->dev, "qsgmii65 %s%u %02x read failed: %d\n", b, bus, phy, ret);
+}
+
+/*
+ * Read both copper MDIO buses and the QSGMII65 cores. No configuration writes; the shadow/RDB reads write selectors and
+ * the RDB mode enter/exit, the QSGMII65 reads the block/AER selectors (put back after).
+ */
 void us48_mdio_scan(struct us48_cmic *u)
 {
 	static const u8 regs[] = { 2, 3, 0, 1, 1, 4, 5, 9, 10 };
@@ -602,7 +653,17 @@ void us48_mdio_scan(struct us48_cmic *u)
 				 v[5], v[6], v[7], v[8]);
 			if (!internal && v[0] == 0x600d && v[1] == 0x845b)
 				octal_phy_diag(u, &cu, phy);
+			if (!internal && v[0] == 0x0143 && v[1] == 0xbff0)
+				qsgmii65_diag(u, &cu, false, 0, phy);
 		}
+	}
+	/* Internal bus 1: OM puts the GPORT2 QSGMII2X core at addr 17; ID reads only, then the same per-lane status. */
+	for (phy = 0; phy < 32; phy++) {
+		u16 id1, id2;
+
+		if (!bcm_cmic_miim_read(&cu, true, 1, phy, 2, &id1) && !bcm_cmic_miim_read(&cu, true, 1, phy, 3, &id2) &&
+		    id1 == 0x0143 && id2 == 0xbff0)
+			qsgmii65_diag(u, &cu, true, 1, phy);
 	}
 	mutex_unlock(&u->mdio);
 }
@@ -628,7 +689,7 @@ static int phy_scan_set(const char *val, const struct kernel_param *kp)
 
 static const struct kernel_param_ops phy_scan_ops = { .set = phy_scan_set };
 module_param_cb(phy_scan, &phy_scan_ops, NULL, 0200);
-MODULE_PARM_DESC(phy_scan, "1 = read copper status and octal-PHY vendor state on both MIIM bus-0s");
+MODULE_PARM_DESC(phy_scan, "1 = read copper status and octal-PHY vendor state on both MIIM bus-0s, and per-lane status of each QSGMII65 core (ext bus 0, int bus 1)");
 
 struct bcm_hr2_ge us48_ge_of(const struct us48_port *p)
 {

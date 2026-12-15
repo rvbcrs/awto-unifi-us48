@@ -14,7 +14,7 @@ Design and bench plan for the all-copper target: [#4](https://github.com/awto-au
 - Copper bring-up (GPORT MAC, PHY AN, private VLAN, PORT_TAB, link bitmap) runs at the first `ip link set up`; block-wide GPORT init and the octal top reset once per GPORT block. Link poll (1 s) only for open ports.
 - Every port is in a private VLAN with the CPU only (vid 4040 + front, [switchdev.md](switchdev.md) VID plan) until it joins a Linux bridge; bridges are offloaded per unit.
 - HiGig: logical 28/29 (physical 30/32) on each chip, 12.73G dual-lane HiGig2. Links up with the opt-in `higig=1` knob (driver-internals 15). Cross-chip ASIC forwarding proven with test-time stacking/VLAN writes (`scripts/asic_fwd_test.py`, driver-internals 15.4); the driver itself still writes no stacking tables.
-- Read-only PHY inventory: `echo 1 > /sys/module/us48_cmic/parameters/phy_scan` (unit 0) or `.../us48_cmic_xe/parameters/phy_scan` (unit 1), then `dmesg`. No configuration writes; the shadow/RDB reads write selectors and the RDB mode enter/exit.
+- Read-only PHY inventory: `echo 1 > /sys/module/us48_cmic/parameters/phy_scan` (unit 0) or `.../us48_cmic_xe/parameters/phy_scan` (unit 1), then `dmesg`. No configuration writes; the shadow/RDB reads write selectors and the RDB mode enter/exit. Each QSGMII65 core (ID `0143:bff0`, ext bus 0 and int bus 1) also logs one `qsgmii65` line per lane (driver-internals 12.6); its block/AER selectors are put back after.
 
 ## Representative-test rule (Dan, 2026-11-17)
 - One known-peer link per copper PHY family (integrated GPHY, octal) per chip; one link per SFP/SFP+ media type. No cable test of every jack.
