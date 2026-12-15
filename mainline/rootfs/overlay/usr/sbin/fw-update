@@ -6,6 +6,8 @@
 #   fw-update URL        download, check, write slot B (kernel0b), set the trial flag (fwtry), reboot (manual, no signature)
 #   fw-update check FILE  a valid uImage of this firmware for this board? prints its name
 #   fw-update commit      boot time (rc.d/S31fw-commit): running from slot B -> copy it to slot A once the controller answered
+#   fw-update confirm     the running build works (said by hand, or by the installer from stock): commit without waiting
+#                         for the controller
 # Feed (tools/fw_release.py in UnifiFW): <feed>/<board>-latest.txt (board, build, name, file, size, sha256), signed in
 # <board>-latest.sig with the key whose public half is /etc/fw-sign.pub; the URL is /config/fw-feed, else /etc/fw-feed.
 # The stock U-Boot boots slot B once when fwtry holds "TRY1" (it erases the flag first), else slot A, else slot B (bootcmd in
@@ -146,7 +148,7 @@ commit() {
 	[ -e "$P" ] && why="trial boot"
 	log "running '$nb' from slot B ($why): waiting for an answer from the controller"
 	t=0
-	until [ -e "$R/run/informd.http" ]; do
+	until [ -e "$R/run/informd.http" ] || [ -e "$R/run/fw-confirmed" ]; do
 		if [ $t -ge "${WAIT:-600}" ]; then
 			[ -e "$P" ] || { log "no answer from the controller after ${t} s; slot A stays as it is"; return 1; }
 			log "trial failed: no answer from the controller after ${t} s, rebooting into slot A"
@@ -160,7 +162,7 @@ commit() {
 	c=$R/tmp/fw-commit.bin
 	head -c $((64 + 0x$(word "$B" 12))) "$B" > "$c"
 	[ "$(check "$c" 2>/dev/null)" = "$nb" ] || { log "failed: slot B did not read back"; rm -f "$c"; return 1; }
-	log "controller answered: copying '$nb' to slot A"
+	log "confirmed: copying '$nb' to slot A"
 	${FLASHCP:-flashcp} "$c" "$A" && [ "$(check "$A" 2>/dev/null)" = "$nb" ] || { log "failed: writing slot A (slot B still boots)"; rm -f "$c"; return 1; }
 	rm -f "$c" "$P"
 	log "update to '$nb' done"
@@ -171,6 +173,7 @@ feed) feed ;;
 poll) poll ;;
 check) check "$2" ;;
 commit) commit ;;
+confirm) touch "$R/run/fw-confirmed" && log "running build confirmed by hand" ;;
 http://* | https://*) install "$1" ;;
-*) echo "usage: fw-update feed | poll | URL | check FILE | commit" >&2; exit 2 ;;
+*) echo "usage: fw-update feed | poll | URL | check FILE | commit | confirm" >&2; exit 2 ;;
 esac

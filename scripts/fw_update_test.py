@@ -131,6 +131,16 @@ def _(t):
     assert (t / "dev/mtd3").read_bytes() == OLD and (t / "dev/mtd4").read_bytes() == NEW
 
 
+@case("confirm: fresh install from stock (A blank, no pending, no controller) -> A = B; without confirm A stays")
+def _(t):
+    setup(t, NEW, b"\0" * 0x10000, NEW)
+    r = run(t, ["commit"])
+    assert r.returncode == 1 and "stays as it is" in r.stderr and not (t / "rebooted").exists(), r
+    assert run(t, ["confirm"]).returncode == 0 and (t / "run/fw-confirmed").exists()
+    r = run(t, ["commit"])
+    assert r.returncode == 0 and "done" in r.stderr and (t / "dev/mtd3").read_bytes() == NEW, r
+
+
 @case("commit: A damaged, running B -> A repaired; RAM boot -> nothing")
 def _(t):
     setup(t, NEW, BADCRC, NEW)
