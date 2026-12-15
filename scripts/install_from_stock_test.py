@@ -140,11 +140,16 @@ def main() -> int:
                 assert "already runs the open firmware" in str(e)
             (root / "etc/fw-build").unlink()
             print("  ok  refused: already runs the open firmware")
-            refused("not a US-48-500W", parts(EEPROM=b"\xff" * 12 + bytes.fromhex("eb31") + b"\xff" * (0x10000 - 14)))
+            eeprom = lambda sysid: b"\xff" * 12 + bytes.fromhex(sysid) + b"\xff" * (0x10000 - 14)  # noqa: E731
+            refused("is not a US-48-500W or US-24-250W", parts(EEPROM=eeprom("eb30")))
+            refused("is not a US-24 build", parts(EEPROM=eeprom("eb31")))  # a US-48 image on a US-24
+            fake(root, parts(EEPROM=eeprom("eb31")))
+            assert I.install(sw(), uimage("US-24 2612151200 x", b"x"), t / "bk-us24ok", reboot=False, dry=True)
+            print("  ok  US-24-250W (sysid eb31): its own image passes every check (dry run)")
             refused("is not one this installer was tested with", parts(), cmdline="ubootver=usw-v1.1.6.122 ubntbootid=0")
             refused("no fallback", parts(kernel1=b"\xff" * 0xF10000))
             refused("env CRC wrong", parts(**{"u-boot-env": b"\xff" * 0x10000}))
-            refused("not the stock US-48 one", parts(), mtd='mtd0: 000c0000 00010000 "u-boot"\n')
+            refused("not the stock one", parts(), mtd='mtd0: 000c0000 00010000 "u-boot"\n')
             bad = uimage("US-24 2612151200 x", b"x")
             fake(root, parts())
             try:

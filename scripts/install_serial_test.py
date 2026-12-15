@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from install_from_stock import Refused  # noqa: E402
-from install_serial import Console, install, mdump, printenv, ymodem_send  # noqa: E402
+from install_serial import Console, check, install, mdump, printenv, ymodem_send  # noqa: E402
 
 # md.b and printenv as U-Boot usw-v1.1.4.115 prints them (console log of 2026-12-15)
 MD = """02000000: 27 05 19 56 1b ca 08 e6 6b 20 db bb 00 58 3c 25    '..V....k ...X<%
@@ -74,6 +74,14 @@ for old in (b"US-48 2612151111 7.4.0-rc6-norm", b"US-48 mainline 7.4.0"):  # ref
     except Refused as e:
         assert "older than" in str(e), e
 print("ok minimum build")
+assert check(uimg(b"US-24 2612151400 x"), "US-24") and check(uimg(b"US-48 2612151400 x"), None)
+for img, board in ((b"US-24 2612151400 x", "US-48"), (b"US-16 2612151400 x", None)):
+    try:
+        check(uimg(img), board)
+        raise AssertionError(f"{img} for {board} not refused")
+    except Refused as e:
+        assert "build of this firmware" in str(e), e
+print("ok board match")
 
 
 class Pty:

@@ -6,6 +6,8 @@ P=/sys/module/us48_cmic/parameters/schan
 MDIV=22
 [ -r /config/us48-core-mdiv ] && MDIV=$(cat /config/us48-core-mdiv)
 exec 2>/dev/kmsg
+# US-24-250W: core clock stays at the boot loader's; 153 MHz is chosen and measured on the US-48-500W only
+grep -q unifi-us-24-250w /proc/device-tree/compatible && { echo "us48-pll: US-24-250W, core clock left at stock" > /dev/kmsg; exit 0; }
 [ -w $P ] || { echo "us48-pll: no $P, core clock left at stock" > /dev/kmsg; exit 1; }
 case $MDIV in
 ''|*[!0-9]*) echo "us48-pll: bad mdiv '$MDIV', core clock left at stock" > /dev/kmsg; exit 1 ;;

@@ -4,7 +4,7 @@
 Fixtures are synthetic system.cfg files in the layout UniFi Network 10.0.162 sends to a US-24
 (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 13.3), with dummy secrets; the VLAN keys as it sends them for
 vlan_caps 7 (section 15). ip/ethtool/bridge are shims that log their arguments; net devices (ge2..ge24
-bridged, as us24-bringup) and the PoE chips are a fake sysfs tree. Runs with the host sh, or with --busybox in the
+bridged, as S06us48-bridge on a US-24) and the PoE chips are a fake sysfs tree. Runs with the host sh, or with --busybox in the
 busybox:1.37 image (the rootfs busybox version).
 
   python3 scripts/cfg_apply_test.py [--busybox]

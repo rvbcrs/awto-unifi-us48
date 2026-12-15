@@ -1,6 +1,6 @@
 #!/bin/sh
 # udhcpc event script (the busybox default -s): the lease's address, default route and DNS servers on $interface.
-# Used by us24-bringup IP=dhcp. A renew that keeps the address changes nothing, so the inform connection stays up.
+# Used by udhcpc on ge1 (rc.d/S04us48-net, MGMT_IP=dhcp). A renew that keeps the address changes nothing, so the inform connection stays up.
 # udhcpc formats ip/mask/router/dns itself (dotted quads, prefix length); SANITIZEOPT cleans the string options.
 case $1 in
 deconfig)

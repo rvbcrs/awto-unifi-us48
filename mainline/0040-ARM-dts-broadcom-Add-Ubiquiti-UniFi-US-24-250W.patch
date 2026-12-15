@@ -15,16 +15,16 @@ the CMIC MSPI, six BCM59111 PoE chips on mux channel 4 with their reset
 line, two LM75 on channel 6 with the quiet-rule thermal zones, the two
 1G SFP cages and the switch ports for us48_cmic. Left out until verified:
 the system LED, the reset button, the PoE INT line, the second RAM bank.
-Every flash partition stays read-only except cfg, the stock configuration
-partition: it holds the persistent /config (jffs2) once the owner has
-backed it up and formatted it.
+The flash layout is the US-48-500W one: the stock kernel0 range holds
+firmware slots A and B, the trial flag and awto-cfg (/config), the only
+writable partitions; stock stays in kernel1.
 
 Signed-off-by: TODO
 ---
  .../devicetree/bindings/arm/bcm/brcm,hr2.yaml |   1 +
  arch/arm/boot/dts/broadcom/Makefile           |   1 +
- .../bcm53344-ubnt-unifi-us-24-250w.dts        | 736 ++++++++++++++++++
- 3 files changed, 738 insertions(+)
+ .../bcm53344-ubnt-unifi-us-24-250w.dts        | 758 ++++++++++++++++++
+ 3 files changed, 760 insertions(+)
  create mode 100644 arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
 
 diff --git a/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml b/Documentation/devicetree/bindings/arm/bcm/brcm,hr2.yaml
@@ -56,7 +56,7 @@ new file mode 100644
 index 0000000..b619ec8
 --- /dev/null
 +++ b/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-24-250w.dts
-@@ -0,0 +1,736 @@
+@@ -0,0 +1,758 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 +/*
 + * DTS for Ubiquiti UniFi Switch 24 PoE 250W (US-24-250W)
@@ -68,8 +68,8 @@ index 0000000..b619ec8
 + * that tree. Sources: UnifiFW docs/SWITCHDRVR_FINDINGS.md. Nothing here
 + * is verified on a US-24 yet. Left out until it is: the system LED and
 + * the reset button (no stock evidence for their pins), the PoE INT
-+ * line and the second RAM bank. The only writable flash partition is
-+ * cfg (stock configuration), for /config after a backup (us24-persist).
++ * line and the second RAM bank. Flash layout as the US-48-500W: A/B
++ * firmware slots, trial flag and awto-cfg in the stock kernel0 range.
 + */
 +
 +/dts-v1/;
@@ -742,9 +742,9 @@ index 0000000..b619ec8
 +		spi-cpol;
 +		spi-cpha;
 +
-+		/* Stock layout (mtdparts of the stock environment). Read-only except cfg:
-+		 * the stock config there is replaced by /config only through us24-persist
-+		 * (backup, hash check, then format). Never write the others. */
++		/* Stock layout (mtdparts of the stock environment), with the stock kernel0 range split as on
++		 * the US-48-500W (0036, 0041): firmware slots A and B, the trial flag and awto-cfg (/config).
++		 * Only those four are writable. Stock stays in kernel1 (U-Boot force_bootsel=1). */
 +		partitions {
 +			compatible = "fixed-partitions";
 +			#address-cells = <1>;
@@ -768,10 +768,31 @@ index 0000000..b619ec8
 +				read-only;
 +			};
 +
++			/*
++			 * Firmware slots A and B and the trial flag. The stock U-Boot
++			 * boots slot B once when the flag holds "TRY1" (erasing the
++			 * flag first), else slot A, falling back to slot B when slot A
++			 * fails its CRC. Linux writes all three for updates.
++			 */
 +			partition@e0000 {
 +				label = "kernel0";
-+				reg = <0xe0000 0xf00000>;
-+				read-only;
++				reg = <0xe0000 0x700000>;
++			};
++
++			partition@7e0000 {
++				label = "kernel0b";
++				reg = <0x7e0000 0x6f0000>;
++			};
++
++			partition@ed0000 {
++				label = "fwtry";
++				reg = <0xed0000 0x10000>;
++			};
++
++			/* Last 1 MiB of the stock kernel0 range: writable jffs2 for persistent config */
++			partition@ee0000 {
++				label = "awto-cfg";
++				reg = <0xee0000 0x100000>;
 +			};
 +
 +			partition@fe0000 {
@@ -783,6 +804,7 @@ index 0000000..b619ec8
 +			partition@1ef0000 {
 +				label = "cfg";
 +				reg = <0x1ef0000 0x100000>;
++				read-only;
 +			};
 +
 +			partition@1ff0000 {

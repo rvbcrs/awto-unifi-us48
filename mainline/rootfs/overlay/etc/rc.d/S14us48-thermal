@@ -4,7 +4,11 @@
 
 M=/lib/modules/$(uname -r)
 exec 2>/dev/kmsg
+# US-24-250W: quiet=0 until its sensors are proven there, so a zone that does not read means 100 %, not level 0
+Q=
+grep -q unifi-us-24-250w /proc/device-tree/compatible && Q=quiet=0
 for m in us48_cmic_gpio us48_cmic_mspi us48_pvtmon us48_boardio us48_fan; do
 	[ -d /sys/module/$m ] && continue	# us48_cmic_gpio: loaded by S05us48-sfp
-	insmod $M/$m.ko || echo "us48-thermal: insmod $m failed rc=$?" > /dev/kmsg
+	[ $m = us48_fan ] && a=$Q || a=
+	insmod $M/$m.ko $a || echo "us48-thermal: insmod $m failed rc=$?" > /dev/kmsg
 done

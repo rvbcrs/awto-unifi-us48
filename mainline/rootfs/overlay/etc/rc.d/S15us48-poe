@@ -9,6 +9,9 @@ OV=
 # bench: override file = one chip runs a test image; every port stays shut
 [ -s /etc/poe-fw-override ] && { OV="fw_override=$(cat /etc/poe-fw-override)"; EN=0; }
 [ -d /sys/module/bcm59111 ] && exit 0
+# shortcut: no PoE on the US-24-250W yet (chip family and supply per unit unproven, BOARD-2 "PoE defect"); add it with a
+# per-unit check of reg 0x43 (BCM59111, not BCM59121) once one unit has been measured (TEST_PLAN P1)
+grep -q unifi-us-24-250w /proc/device-tree/compatible && { echo "us48-poe: US-24-250W, PoE not started" > /dev/kmsg; exit 0; }
 # Runs after S14us48-thermal on purpose: us48_fan attaches us48_boardio, which sends the 802.3 mode field (0xaa) to every
 # port; with field 0 the chips detect nothing (docs/poe.md M1, #184). bcm59111 also needs the us48_boardio symbols.
 (

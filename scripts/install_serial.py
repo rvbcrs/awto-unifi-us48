@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install this firmware on a UniFi US-48-500W through its front Console port: also on a switch in Error-A12.
+"""Install this firmware on a UniFi US-48-500W or US-24-250W through its Console port: also on a switch in Error-A12.
 
   python3 scripts/install_serial.py <serial-port> [--image FILE] [--backup DIR] [--baud 460800] [--dry-run]
      serial port: macOS /dev/cu.usbserial-..., Linux /dev/ttyUSB0, Windows COM3
@@ -10,8 +10,9 @@ with DHCP, Python 3.9+ with pyserial (pip install pyserial), and the OpenSSH cli
 Stock firmware in Error-A12 starts no switch driver, so it has no network at all, and the stock U-Boot has no Ethernet
 driver on this board: the console port is the only way in. Only U-Boot and this firmware itself are used, never stock
 Linux (UnifiFW docs/INSTALL_FROM_STOCK.md, "A12"):
- 1. You switch the US-48 off and on. U-Boot's autoboot is stopped; checks: U-Boot build (usw-v1.1.4.115), US-48-500W in
-    the EEPROM (sysid 0xeb62), a valid stock image in kernel1 (the fallback: uImage header and data CRC).
+ 1. You switch the switch off and on. U-Boot's autoboot is stopped; checks: U-Boot build (usw-v1.1.4.115), the model in
+    the EEPROM (sysid 0xeb62 or 0xeb31; it picks the image from the feed), a valid stock image in kernel1 (the fallback:
+    uImage header and data CRC).
  2. The image is loaded into RAM (YMODEM) and started. A build that is in neither slot leaves the flash alone (rc.sh).
  3. Over the network (DHCP on port 1, SSH with a one-time key placed through the console and the host key read there):
     backup of all partitions to this computer, sha256 checked; slot B written and checked; slot A cleared.
@@ -37,7 +38,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_from_stock import BLOCK, ENV, SYSID, UBOOT_OK, Refused, env_build, env_parse, fetch_image, say, uimage  # noqa: E402
+from install_from_stock import BLOCK, BOARDS, ENV, UBOOT_OK, Refused, env_build, env_parse, fetch_image, say, uimage  # noqa: E402
 
 # Flash layout as this firmware's device tree has it (mainline/0041), in /proc/mtd order.
 OURS = [("u-boot", 0xC0000), ("u-boot-env", 0x10000), ("shmoo", 0x10000), ("kernel0", 0x700000), ("kernel0b", 0x6F0000),
@@ -208,15 +209,22 @@ class Ssh:
         return r.stdout
 
 
-def install(port: str, image: bytes, out: Path, baud: int, work: Path, dry: bool = False) -> None:
+def check(image: bytes, board: str | None) -> str:
+    """name of an image of this firmware for slot B (for that board, when known) that is safe to RAM-boot, else Refused"""
     name = uimage(image)
-    if not name.startswith("US-48 ") or len(image) > 0x6F0000:
-        raise Refused(f"image '{name}' is not a US-48 build of this firmware for slot B")
-    build = name.split()[1] if len(name.split()) > 1 else ""
+    b, build = (name.split() + ["", ""])[:2]
+    if b not in BOARDS.values() or board not in (None, b) or len(image) > 0x6F0000:
+        raise Refused(f"image '{name}' is not a {board or 'US-48/US-24'} build of this firmware for slot B")
     if not build.isdigit() or int(build) < MIN_BUILD:
         raise Refused(f"build '{build}' is older than {MIN_BUILD}: a RAM boot of it would write to flash before the backup")
+    return name
+
+
+def install(port: str, image: bytes | None, out: Path, baud: int, work: Path, dry: bool = False) -> None:
+    if image is not None:
+        check(image, None)  # before the power cycle
     con = Console(port, work / "console.log")
-    say(f"image '{name}'. Now switch the US-48 off and on again (unplug the power cable, plug it back in)")
+    say("Now switch the switch off and on again (unplug the power cable, plug it back in)")
     con.catch()
     ver = con.uboot("version")
     if not any(v in ver for v in UBOOT_OK):
@@ -226,8 +234,11 @@ def install(port: str, image: bytes, out: Path, baud: int, work: Path, dry: bool
         raise Refused("the U-Boot env has no ubntappinit/ubntboot/bootargs: not a stock env")
     con.uboot("sf probe")
     sysid = con.flash(0x1FF0000, 0x10)[12:14].hex()
-    if sysid != SYSID:
-        raise Refused(f"EEPROM sysid 0x{sysid or '?'} is not a US-48-500W (0x{SYSID})")
+    board = BOARDS.get(sysid)
+    if not board:
+        raise Refused(f"EEPROM sysid 0x{sysid or '?'} is not a US-48-500W or US-24-250W ({', '.join('0x' + s for s in BOARDS)})")
+    image = fetch_image(board) if image is None else image  # newest release of the feed for this model
+    name = check(image, board)
     h = con.flash(0xFE0000, 64)  # kernel1 (this U-Boot has no iminfo): uImage header, then data CRC in U-Boot
     magic, hcrc, _, size, _, _, dcrc = struct.unpack(">7I", h[:28]) if len(h) == 64 else (0,) * 7
     if magic != 0x27051956 or zlib.crc32(h[:4] + b"\0" * 4 + h[8:]) != hcrc or 64 + size > 0xF10000:
@@ -235,8 +246,8 @@ def install(port: str, image: bytes, out: Path, baud: int, work: Path, dry: bool
     con.uboot(f"sf read {LOAD:#x} 0xfe0000 {64 + size:#x}", 180)
     if con.crc32(LOAD + 64, size) != dcrc:
         raise Refused("kernel1 holds no valid stock image (data CRC): no fallback, not installing")
-    say("U-Boot {}, US-48-500W, fallback in kernel1: {}".format(
-        next(v for v in UBOOT_OK if v in ver), h[32:].split(b"\0")[0].decode(errors="replace")))
+    say("U-Boot {}, {}, image '{}', fallback in kernel1: {}".format(
+        next(v for v in UBOOT_OK if v in ver), board, name, h[32:].split(b"\0")[0].decode(errors="replace")))
 
     say(f"loading '{name}' into RAM at {baud} baud (a few minutes) ...")
     con.loady(image, baud)
@@ -337,14 +348,14 @@ def main() -> int:
     a = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     a.add_argument("port")
     a.add_argument("--image", help="local image instead of the newest release of the feed")
-    a.add_argument("--backup", help="backup directory (default ./us48-backup-<time>)")
+    a.add_argument("--backup", help="backup directory (default ./unifi-backup-<time>)")
     a.add_argument("--baud", type=int, default=460800, help="YMODEM speed (default 460800; 115200 if that fails)")
     a.add_argument("--dry-run", action="store_true", help="RAM boot, checks and backup only; nothing is written")
     args = a.parse_args()
     with tempfile.TemporaryDirectory() as w:
         try:
-            install(args.port, fetch_image(args.image),
-                    Path(args.backup or f"us48-backup-{time.strftime('%Y%m%d-%H%M%S')}"), args.baud, Path(w), args.dry_run)
+            install(args.port, Path(args.image).read_bytes() if args.image else None,
+                    Path(args.backup or f"unifi-backup-{time.strftime('%Y%m%d-%H%M%S')}"), args.baud, Path(w), args.dry_run)
         except Refused as e:
             say(f"stopped: {e}")
             log = Path(w) / "console.log"

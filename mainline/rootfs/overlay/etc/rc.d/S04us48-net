@@ -23,14 +23,22 @@ insmod $M/us48_cmic_xe.ko || echo "us48-net: insmod xe failed rc=$?" > /dev/kmsg
 if dmesg | grep -q 'unit 1 cold init: .* FAILED'; then
 	rmmod us48_cmic_xe && echo "us48-net: unit 1 cold init failed: us48_cmic_xe removed, unit 0 only (front 1-24, SFP 1/2)" > /dev/kmsg
 fi
+# ge1 = this unit's MAC0 from the EEPROM (board-id), else the driver's fixed MAC, the same on every unit; the other ports
+# keep the driver's locally administered MACs
+mac=$(board-id 2>/dev/null | sed -n 's/^BOARD_MAC=//p')
+case $mac in
+[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f])
+	ip link set ge1 address "$mac" || echo "us48-net: ge1 MAC $mac failed" > /dev/kmsg ;;
+*) echo "us48-net: no valid EEPROM identity, ge1 keeps the driver MAC" > /dev/kmsg ;;
+esac
 for i in ge1 xe49 xe50; do
 	[ -d /sys/class/net/$i ] || continue
 	echo 1 > /proc/sys/net/ipv6/conf/$i/disable_ipv6
 	ip link set $i up
 done
-# SFP 1/2 (unit 0, #143): netdevs exist and the TSC is powered, admin down until used
-for i in xe51 xe52; do
-	echo 1 > /proc/sys/net/ipv6/conf/$i/disable_ipv6
+# SFP 1/2 (unit 0, #143; US-24-250W: xe25/xe26): netdevs exist and the TSC is powered, admin down until used
+for i in xe25 xe26 xe51 xe52; do
+	[ -d /sys/class/net/$i ] && echo 1 > /proc/sys/net/ipv6/conf/$i/disable_ipv6
 done
 # One address, several ports on the same LAN (ge1 + xe49): answer ARP only on the port that owns the address, source from it (#146)
 echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore

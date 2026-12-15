@@ -113,7 +113,7 @@ BUSYBOX_OPTS = {
     "FLASH_ERASEALL": "y",  # first-boot format of /config (awto-cfg, #199)
     # firmware updates from the controller (usr/sbin/fw-update): download, then write a slot with read-back
     "WGET": "y", "FEATURE_WGET_HTTPS": "y", "FEATURE_WGET_TIMEOUT": "y", "FLASHCP": "y",
-    # UniFi adoption on an ordinary LAN: DHCP address (us24-bringup IP=dhcp, /usr/share/udhcpc/default.script) and the
+    # UniFi adoption on an ordinary LAN: DHCP address (S04us48-net MGMT_IP=dhcp, /usr/share/udhcpc/default.script) and the
     # controller's NTP servers (cfg-apply ntpclient.*); no DHCP or NTP server
     "UDHCPC": "y", "FEATURE_UDHCPC_ARPING": "y", "FEATURE_UDHCPC_SANITIZEOPT": "y",
     "UDHCPC_DEFAULT_SCRIPT": '"/usr/share/udhcpc/default.script"', "NTPD": "y", "FEATURE_NTPD_SERVER": "n",

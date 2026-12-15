@@ -30,7 +30,7 @@
 # (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14).
 #
 # Controller values are data: each one is passed as a single argument, never through eval.
-# Run it after the drivers are loaded (us24-bringup): the state is recorded even when a command failed.
+# Run it after the drivers are loaded (rc.d): the state is recorded even when a command failed.
 # ponytail: a failed change is retried only when its value changes again; rm <new>.applied re-applies all.
 # Test: scripts/cfg_apply_test.py.
 

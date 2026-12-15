@@ -9,22 +9,20 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs tmpfs /tmp
 mount -t tmpfs tmpfs /run
 ip link set lo up	# nothing else does: 127.0.0.1 is needed for local listeners (an ssh -R forward, for one)
-# Board from the device tree. The rc.d scripts, module set and flash layout below are US-48-500W only;
-# any other board gets the base system and a console shell, and nothing here touches its hardware or flash
-# (US-24: /config is mounted if the owner set it up with us24-persist; mounting never formats).
+# Board from the device tree. The rc.d scripts, module set and flash layout below are for the US-48-500W and the
+# US-24-250W (one switch chip, same flash layout; the scripts skip what that board lacks). Any other board gets the
+# base system and a console shell, and nothing here touches its hardware or flash.
 BOARD=$(tr '\0' '\n' < /proc/device-tree/compatible | head -n 1)
 case "$BOARD" in
 ubnt,unifi-us-48-500w) hostname us48 ;;
+ubnt,unifi-us-24-250w) hostname us24 ;;
 *)
 	hostname "${BOARD##*unifi-}"
 	echo "rc: board $BOARD: no rc.d scripts, no drivers loaded, flash untouched" > /dev/kmsg
 	syslogd -L -O /tmp/messages -s 256
 	# a boot loader that left the SP805 running: feed it, or the board resets 60 s after boot
 	grep -q active /sys/class/watchdog/watchdog0/state 2>/dev/null && watchdog -T 30 -t 5 /dev/watchdog
-	# US-24: /config on the stock cfg partition, only once the owner formatted it (us24-persist); never formats here
-	[ "$BOARD" = ubnt,unifi-us-24-250w ] && us24-persist mount 2>/dev/kmsg
-	(board-inventory 2>&1 | tee /tmp/inventory > /dev/console
-	 [ "$BOARD" = ubnt,unifi-us-24-250w ] && echo "rc: drivers are loaded by hand: us24-bringup (RAM only, see the script head)" > /dev/console) &
+	(board-inventory 2>&1 | tee /tmp/inventory > /dev/console) &
 	exit 0
 	;;
 esac

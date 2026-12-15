@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install this firmware on a UniFi US-48-500W that runs stock UniFi firmware: over SSH, no serial cable.
+"""Install this firmware on a UniFi US-48-500W or US-24-250W that runs stock UniFi firmware: over SSH, no serial cable.
 
   python3 scripts/install_from_stock.py <switch-ip> [--user U] [--password P] [--image FILE] [--backup DIR] [--dry-run]
   python3 scripts/install_from_stock.py <ip> --confirm-only     # after the reboot, if the switch came back elsewhere
@@ -8,10 +8,10 @@ Python 3.9+ standard library and the OpenSSH client (macOS, Linux). The SSH logi
 switch that was never adopted, else the device credentials the UniFi controller set (Settings > System > Device SSH).
 
 What it does (UnifiFW docs/INSTALL_FROM_STOCK.md):
- 1. Checks, read-only: stock flash layout by name and size, US-48-500W in the EEPROM (sysid 0xeb62), a tested U-Boot,
+ 1. Checks, read-only: stock flash layout by name and size, the model in the EEPROM (sysid 0xeb62 or 0xeb31), a tested U-Boot,
     a valid stock image in kernel1 (the fallback), writable partitions, not already this firmware.
  2. Backup of all seven partitions to the PC, each compared with a sha256 taken on the switch.
- 3. The image (default: newest release of the update feed, sha256 from its manifest) to slot B in kernel0, read back;
+ 3. The image (default: newest release of the update feed for that model, sha256 from its manifest) to slot B in kernel0, read back;
     the start of slot A blanked, and in its second block the controller URL and key of an adopted stock switch (read
     by the new firmware at its first boot: usr/sbin/informd-handover, so the switch stays adopted; the key never goes
     over the SSH session after the reboot, whose host key cannot be checked); the trial flag TRY1 set; then the
@@ -49,7 +49,7 @@ BLOCK = 0x10000
 SLOT_B, SLOT_B_MAX, FLAG = 0x700000, 0x6F0000, 0xDF0000
 # U-Boot builds whose boot commands (hush if, itest.l, sf erase, bootm returning on a bad image) were tried on hardware.
 UBOOT_OK = ("usw-v1.1.4.115",)
-SYSID = "eb62"
+BOARDS = {"eb62": "US-48", "eb31": "US-24"}  # EEPROM sysid -> board in image names and the feed (us48-latest.txt)
 ENV = {  # added to the stock env; bttry/bta/btb as on the A/B update path (UnifiFW docs/OTA_PLAN.md 5)
     "bttry": "sf read 0x2000000 0xed0000 4; if itest.l *0x2000000 == 0x31595254; then sf probe; sf erase 0xed0000 0x10000;"
              " sf read 0x2000000 0xed0000 4; if itest.l *0x2000000 == 0xffffffff; then run btb; fi; fi",
@@ -158,7 +158,7 @@ def preflight(sw: Switch) -> dict:
     mtds = re.findall(r'^(mtd\d+): ([0-9a-f]+) ([0-9a-f]+) "([^"]+)"', sw.text(f"cat {sw.p('/proc/mtd')}"), re.M)
     got = [(name, int(size, 16)) for _, size, _, name in mtds]
     if got != STOCK or any(f"mtd{i}" != m[0] or int(m[2], 16) != BLOCK for i, m in enumerate(mtds)):
-        raise Refused(f"flash layout is not the stock US-48 one: {got}")
+        raise Refused(f"flash layout is not the stock one: {got}")
     for i, (name, _) in enumerate(STOCK):
         flags = sw.text(f"cat {sw.p(f'/sys/class/mtd/mtd{i}/flags')} 2>/dev/null", check=False).strip()
         if name in ("u-boot-env", "kernel0") and flags and not int(flags, 16) & 0x400:
@@ -168,11 +168,12 @@ def preflight(sw: Switch) -> dict:
     if not uboot.startswith(UBOOT_OK):
         raise Refused(f"U-Boot '{uboot or '?'}' is not one this installer was tested with ({', '.join(UBOOT_OK)})")
     sysid = sw.run(f"dd if={sw.p('/dev/mtd6')} bs=2 skip=6 count=1 2>/dev/null").hex()
-    if sysid != SYSID:
-        raise Refused(f"EEPROM sysid 0x{sysid} is not a US-48-500W (0x{SYSID})")
+    board = BOARDS.get(sysid)
+    if not board:
+        raise Refused(f"EEPROM sysid 0x{sysid} is not a US-48-500W or US-24-250W ({', '.join('0x' + s for s in BOARDS)})")
     bootid = (re.search(r"\bubntbootid=(\d)", cmdline) or [None, "?"])[1]
-    say(f"stock firmware on a US-48-500W, U-Boot {uboot}, running from kernel{bootid}")
-    return {"uboot": uboot, "bootid": bootid}
+    say(f"stock firmware on a {board}, U-Boot {uboot}, running from kernel{bootid}")
+    return {"uboot": uboot, "bootid": bootid, "board": board}
 
 
 def backup(sw: Switch, out: Path) -> dict[str, bytes]:
@@ -192,12 +193,11 @@ def backup(sw: Switch, out: Path) -> dict[str, bytes]:
     return parts
 
 
-def fetch_image(path: str | None) -> bytes:
-    if path:
-        return Path(path).read_bytes()
-    man = dict(line.split("=", 1) for line in urllib.request.urlopen(f"{FEED}/us48-latest.txt", timeout=60)
+def fetch_image(board: str) -> bytes:
+    slug = board.replace("-", "").lower()
+    man = dict(line.split("=", 1) for line in urllib.request.urlopen(f"{FEED}/{slug}-latest.txt", timeout=60)
                .read().decode().splitlines() if "=" in line)
-    if man.get("board") != "US-48" or "/" in man.get("file", "/"):
+    if man.get("board") != board or "/" in man.get("file", "/"):
         raise Refused(f"feed manifest not usable: {man}")
     data = urllib.request.urlopen(f"{FEED}/{man['file']}", timeout=300).read()
     if len(data) != int(man["size"]) or hashlib.sha256(data).hexdigest() != man["sha256"]:
@@ -228,11 +228,12 @@ def mgmt(sw: Switch) -> tuple[str, str] | None:
     return None
 
 
-def install(sw: Switch, image: bytes, backup_dir: Path, reboot: bool = True, dry: bool = False) -> tuple[str, str] | None:
+def install(sw: Switch, image: bytes | None, backup_dir: Path, reboot: bool = True, dry: bool = False) -> tuple[str, str] | None:
+    board = preflight(sw)["board"]
+    image = fetch_image(board) if image is None else image
     name = uimage(image)
-    if not name.startswith("US-48 ") or len(image) > SLOT_B_MAX:
-        raise Refused(f"image '{name}' ({len(image)} bytes) is not a US-48 build of this firmware for slot B")
-    preflight(sw)
+    if not name.startswith(f"{board} ") or len(image) > SLOT_B_MAX:
+        raise Refused(f"image '{name}' ({len(image)} bytes) is not a {board} build of this firmware for slot B")
     parts = backup(sw, backup_dir)
     try:
         say(f"fallback: kernel1 holds '{uimage(parts['kernel1'])}'")
@@ -290,7 +291,7 @@ def main() -> int:
     a.add_argument("--user", default="ubnt", help="SSH user of the stock switch (default ubnt)")
     a.add_argument("--password", default="ubnt", help="SSH password of the stock switch (default ubnt)")
     a.add_argument("--image", help="local image instead of the newest release of the feed")
-    a.add_argument("--backup", help="backup directory (default ./us48-backup-<time>)")
+    a.add_argument("--backup", help="backup directory (default ./unifi-backup-<time>)")
     a.add_argument("--confirm-only", action="store_true", help="only the step after the reboot")
     a.add_argument("--dry-run", action="store_true", help="checks and backup only, nothing written")
     args = a.parse_args()
@@ -298,8 +299,8 @@ def main() -> int:
         work = Path(w)
         try:
             if not args.confirm_only:
-                image = fetch_image(args.image)
-                out = Path(args.backup or f"us48-backup-{time.strftime('%Y%m%d-%H%M%S')}")
+                image = Path(args.image).read_bytes() if args.image else None
+                out = Path(args.backup or f"unifi-backup-{time.strftime('%Y%m%d-%H%M%S')}")
                 install(Switch(args.host, args.user, args.password, work, "stock"), image, out, dry=args.dry_run)
                 if args.dry_run:
                     return 0
