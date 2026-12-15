@@ -46,10 +46,12 @@ Not in the line: PoE invalid-temperature counter (the hwmon driver has none), 53
 - One line per check: `PASS|WARN|FAIL name detail`; exit code = FAIL count (summary line excluded). Output: stdout, `/tmp/us48-selftest.log`, `logger -t us48-selftest`. Read-only; target < 2 s; board run 0.37 s (normal profile, 2026-11-19, #35).
 - Boot: `S90us48-selftest` in the background. By hand: `us48-selftest; echo $?`.
 
+On a US-24-250W (DT compatible `ubnt,unifi-us-24-250w`) the counts follow that board: LM75 `0x48`/`0x49` and one die zone, 6 `bcm59111`, 2 SFP sockets on `i2c-5`/`i2c-6` with netdevs `xe25`/`xe26`, and no `pcie` or `unit1-` check (one switch chip).
+
 | Name | Check | Verdict |
 |---|---|---|
 | `cpu` | 1 processor, implementer `0x41`, part `0xc09` (MIDR `0x414fc091`, [hardware.md](hardware.md)) | FAIL otherwise |
-| `clock` | BogoMIPS within +-5 % of `EXPECT_CPU_MHZ` (mainline: timer-based delay on the global timer, BogoMIPS = 2 x PERIPHCLK = ARM MHz) | FAIL otherwise |
+| `clock` | BogoMIPS within +-5 % of `EXPECT_CPU_MHZ` (mainline: timer-based delay on the global timer, BogoMIPS = 2 x PERIPHCLK = ARM MHz) | WARN within +-5 % of 400 (stock U-Boot leaves the ARM at ~398 MHz); FAIL otherwise |
 | `mem` | `MemTotal` | PASS >= 150000 kB (256 MiB minus the 64 MiB a2 carveout, minus 1 MiB ramoops); WARN >= 100000 kB; else FAIL |
 | `thermal` | LM75 x4 and die0/die1 through the thermal zones | FAIL if a zone is unreadable or outside -20..150 C, fewer than 4 + 2 zones, LM75 >= 80 C or die >= 110 C; WARN LM75 >= 70 C or die >= 100 C |
 | `fan` | `us48_fan` `wire_level` >= 0 and `frame_errors` 0 ([fan.md](fan.md)) | FAIL not bound / no frame acked; WARN failed frames since probe |

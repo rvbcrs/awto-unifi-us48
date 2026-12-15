@@ -107,7 +107,8 @@ def build_tree(bad: bool, bb: Path) -> dict:
         put("sys/bus/pci/devices/0000:01:00.0/device", "0x8346\n")
         put("sys/bus/pci/devices/0000:01:00.0/current_link_speed", "5.0 GT/s PCIe\n")
         put("sys/bus/pci/devices/0000:01:00.0/current_link_width", "2\n")
-    for p, cu in (("ge1", True), ("xe49", False), ("xe50", False), (hwdb.lite().probe_netdevs(1)[0], True)):
+    for p, cu in (("ge1", True), ("xe49", False), ("xe50", False), ("xe51", False), ("xe52", False),
+                  (hwdb.lite().probe_netdevs(1)[0], True)):
         put(f"sys/class/net/{p}/operstate", "up\n")
         if cu:
             put(f"sys/class/net/{p}/copper_ready", "1\n" if p == "ge1" else "0\n")
@@ -198,6 +199,20 @@ def main() -> int:
            and field(out, "cause") == "reboot", out[:120])
     syslog = (FIX / "tmp/syslog").read_text() if (FIX / "tmp/syslog").exists() else ""
     expect("syslog line logged", "boot=3" in syslog)
+
+    # US-24-250W: counts from the DT compatible (6 PoE chips, SFP xe25/xe26 on i2c-5/6, no unit 1), stock U-Boot clock = WARN
+    build_tree(False, a.busybox)
+    put("proc/device-tree/compatible", "ubnt,unifi-us-24-250w\0brcm,bcm53344\0")
+    put("proc/cpuinfo", "processor\t: 0\nBogoMIPS\t: 400.00\nCPU implementer\t: 0x41\nCPU part\t: 0xc09\n")
+    for i in range(6):
+        shutil.rmtree(FIX / f"sys/bus/i2c/drivers/bcm59111/8-00{0x28 + i:02x}")
+    for p in ("xe25", "xe26"):
+        put(f"sys/class/net/{p}/operstate", "down\n")
+    rc, out = run("us48-selftest")
+    log("US-24 selftest:\n" + out)
+    expect("US-24 rc 0", rc == 0 and not any(ln.startswith("FAIL ") for ln in out.splitlines()), f"rc={rc}")
+    expect("US-24 board counts", all(s in out for s in ("WARN clock", "PASS poe 6/6", "PASS sfp-xe26", "lm75 48 49"))
+           and not any(s in out for s in ("pcie", "unit1-", "sfp-i2c-3", "sfp-xe49")))
 
     d = build_tree(True, a.busybox)
     rc, out = run("us48-selftest")

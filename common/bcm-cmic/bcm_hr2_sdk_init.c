@@ -1390,7 +1390,8 @@ int bcm_hr2_tsc_reset(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg)
 /* ---- A3: IPIPE/EPIPE table reset ---- */
 
 #define HW_RESET_POLL_US	10	/* DONE poll interval; the oracle does not model waits */
-#define HW_RESET_LIMIT_US	285	/* IPIPE RESET_ALL (longest range): board-measured duration (#233) x1.25 */
+/* Ceiling, the poll returns on DONE. IPIPE RESET_ALL took 228 us on a US-48-500W (#233); a US-24-250W was not done after 395 us. */
+#define HW_RESET_LIMIT_US	2000
 #define HU2_L3_DEFIP_ENTRIES	64	/* SOC_MEM_INFO index count on HR2; regdb shows the superset 512 */
 
 /* DONE poll of an ING/EGR_HW_RESET_CONTROL register; expiry = logged, counted as a failed op (SDK warns and goes on). */

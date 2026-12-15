@@ -10,6 +10,15 @@ LM_WARN=70000; LM_FAIL=80000	# LM75 mC; 80 C = quiet-rule emergency trip (docs/f
 DIE_WARN=100000; DIE_FAIL=110000	# die PVTMON mC; 110 C = emergency trip, 100 C = its hysteresis point
 T_MIN=-20000; T_MAX=150000	# outside = bogus reading (pvtmon driver rejects -40..150 C)
 FAILS=0
+STOCK_CPU_MHZ=400	# stock U-Boot leaves the ARM at ~398 MHz (docs/selftest.md); our installs keep stock U-Boot
+# board counts: US-48-500W (us48.conf), US-24-250W = one BCM53344, LM75 0x48/0x49, one die sensor, six BCM59111,
+# SFP 1/2 = xe25/xe26 on mux channels 2/3 (i2c-5/6), no unit 1
+LM75="48 49 4a 4b"; NDIE=2; NPOE=12; SFP_BUSES="3 4 5 6"; UNIT1=1
+if grep -q unifi-us-24-250w "$R/proc/device-tree/compatible" 2>/dev/null; then
+	LM75="48 49"; NDIE=1; NPOE=6; SFP_BUSES="5 6"; UNIT1=; NET_SFP="xe25 xe26"; NET_PROBE=
+fi
+set -- $LM75; NLM=$#
+set -- $SFP_BUSES; NSFP=$#
 
 : > "$LOG"
 res() {  # status name detail
@@ -33,6 +42,8 @@ bm=$(sed -n 's/^BogoMIPS[^:]*: *\([0-9]*\).*/\1/p' "$R/proc/cpuinfo" | head -n 1
 mhz=${bm:-0}
 if [ "$mhz" -ge $((EXPECT_CPU_MHZ * 95 / 100)) ] && [ "$mhz" -le $((EXPECT_CPU_MHZ * 105 / 100)) ]; then
 	res PASS clock "~${mhz} MHz (BogoMIPS ${bm}), awto-uboot sets ${EXPECT_CPU_MHZ}"
+elif [ "$mhz" -ge $((STOCK_CPU_MHZ * 95 / 100)) ] && [ "$mhz" -le $((STOCK_CPU_MHZ * 105 / 100)) ]; then
+	res WARN clock "~${mhz} MHz (BogoMIPS ${bm}): stock U-Boot clock, awto-uboot sets ${EXPECT_CPU_MHZ}"
 else
 	res FAIL clock "~${mhz} MHz (BogoMIPS ${bm:-none}), want ${EXPECT_CPU_MHZ} +-5 %"
 fi
@@ -61,8 +72,8 @@ for z in "$R"/sys/class/thermal/thermal_zone*; do
 done
 if [ -n "$tbad" ]; then
 	res FAIL thermal "unreadable or out of range:$tbad"
-elif [ $nl -lt 4 ] || [ $nd -lt 2 ]; then
-	res FAIL thermal "lm75 $nl/4, die $nd/2 readable"
+elif [ $nl -lt $NLM ] || [ $nd -lt $NDIE ]; then
+	res FAIL thermal "lm75 $nl/$NLM, die $nd/$NDIE readable"
 elif [ $lmax -ge $LM_FAIL ] || [ $dmax -ge $DIE_FAIL ]; then
 	res FAIL thermal "lm75 max ${lmax} mC (>= $LM_FAIL), die max ${dmax} mC (>= $DIE_FAIL)"
 elif [ $lmax -ge $LM_WARN ] || [ $dmax -ge $DIE_WARN ]; then
@@ -93,11 +104,11 @@ for b in 2 3 4 5 6 7 8 9 10; do
 	[ -e "$R/sys/bus/i2c/devices/i2c-$b" ] || miss="$miss i2c-$b"
 done
 [ -e "$R/sys/bus/i2c/devices/2-0070" ] || miss="$miss mux-0x70"
-for a in 48 49 4a 4b; do
+for a in $LM75; do
 	[ -e "$R/sys/bus/i2c/devices/9-00$a" ] || miss="$miss lm75-0x$a"
 done
 if [ -z "$miss" ]; then
-	res PASS i2c-tree "i2c-2..10, mux 0x70, lm75 0x48..0x4b present"
+	res PASS i2c-tree "i2c-2..10, mux 0x70, lm75 $LM75 present"
 else
 	res FAIL i2c-tree "missing:$miss"
 fi
@@ -107,7 +118,7 @@ pd=$R/sys/bus/i2c/drivers/bcm59111
 if [ -d "$pd" ]; then
 	pn=0
 	for l in "$pd"/*-00*; do [ -e "$l" ] && pn=$((pn + 1)); done
-	if [ $pn -eq 12 ]; then res PASS poe "12/12 bcm59111 bound"; else res FAIL poe "$pn/12 bcm59111 bound"; fi
+	if [ $pn -eq $NPOE ]; then res PASS poe "$pn/$NPOE bcm59111 bound"; else res FAIL poe "$pn/$NPOE bcm59111 bound"; fi
 else
 	res WARN poe "skipped: bcm59111 driver not present"
 fi
@@ -117,7 +128,9 @@ ep=""
 for d in "$R"/sys/bus/pci/devices/*; do
 	[ "$(rd "$d/vendor"):$(rd "$d/device")" = 0x14e4:0x8346 ] && ep=$d
 done
-if [ -z "$ep" ]; then
+if [ -z "$UNIT1" ]; then
+	:	# no unit 1 on this board
+elif [ -z "$ep" ]; then
 	res FAIL pcie "unit 1 endpoint 14e4:8346 not enumerated"
 else
 	res PASS pcie "unit 1 $(rd "$ep/current_link_speed") x$(rd "$ep/current_link_width")"
@@ -143,14 +156,14 @@ else
 	res PASS mtd "$nm partitions, expected names present"
 fi
 
-# sfp cages i2c-3..6 (front 49..52): module present = 0x50 answers (sfp driver sockets counted when it is bound)
+# sfp cages i2c-3..6 (US-48 front 49..52; US-24 i2c-5/6): module present = 0x50 answers (sfp driver sockets counted when it is bound)
 sd=$R/sys/bus/platform/drivers/sfp
 if [ -d "$sd" ]; then
 	sn=0
 	for l in "$sd"/sfp-*; do [ -L "$l" ] && sn=$((sn + 1)); done	# not the "module" link
-	if [ $sn -eq 4 ]; then res PASS sfp-driver "4 sockets bound"; else res FAIL sfp-driver "$sn/4 sockets bound"; fi
+	if [ $sn -eq $NSFP ]; then res PASS sfp-driver "$sn sockets bound"; else res FAIL sfp-driver "$sn/$NSFP sockets bound"; fi
 fi
-for b in 3 4 5 6; do
+for b in $SFP_BUSES; do
 	if [ ! -e "$R/sys/bus/i2c/devices/i2c-$b" ]; then
 		res FAIL sfp-i2c-$b "bus missing"
 		continue
