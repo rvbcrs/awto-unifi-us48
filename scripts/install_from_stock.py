@@ -12,13 +12,15 @@ What it does (UnifiFW docs/INSTALL_FROM_STOCK.md):
     a valid stock image in kernel1 (the fallback), writable partitions, not already this firmware.
  2. Backup of all seven partitions to the PC, each compared with a sha256 taken on the switch.
  3. The image (default: newest release of the update feed, sha256 from its manifest) to slot B in kernel0, read back;
-    the start of slot A blanked; the trial flag TRY1 set; then the U-Boot env: the stock one plus
+    the start of slot A blanked, and in its second block the controller URL and key of an adopted stock switch (read
+    by the new firmware at its first boot: usr/sbin/informd-handover, so the switch stays adopted; the key never goes
+    over the SSH session after the reboot, whose host key cannot be checked); the trial flag TRY1 set; then the
+    U-Boot env: the stock one plus
         bootcmd=sf probe; run bttry; run bta; run ubntappinit ubntboot     force_bootsel=1
     so U-Boot boots slot B once, then slot A, and else stock from kernel1 (force_bootsel=1 makes stock's own boot pick
     kernel1). Until the env is written every reboot starts stock unchanged; a power cut while the env is written leaves a
     bad CRC, U-Boot falls back to its built-in env and starts stock.
- 4. Reboot. The new firmware boots once from slot B. The installer logs in (ubnt/ubnt, the firmware's default), hands over
-    the controller address and key of an adopted switch (syswrapper.sh set-adopt, so it stays adopted), and runs
+ 4. Reboot. The new firmware boots once from slot B. The installer logs in (ubnt/ubnt, the firmware's default) and runs
     fw-update confirm: the firmware copies slot B to slot A and boots from A from then on. Without that confirmation (or
     an answer from a controller within 10 minutes of booting) the next reboot starts stock again.
 Never written: u-boot, shmoo, kernel1, cfg, EEPROM, and the stock bootsel record (last block of kernel1).
@@ -241,14 +243,16 @@ def install(sw: Switch, image: bytes, backup_dir: Path, reboot: bool = True, dry
     env = env_build(stock_env, pad)
     assert dict(env_parse(env)) == {**dict(stock_env), **ENV}
     adopted = mgmt(sw)
-    say("stock switch is adopted: its controller address and key go along" if adopted else "stock switch not adopted")
+    say(f"stock switch is adopted by {adopted[0]}: the new firmware takes that over" if adopted else "stock switch not adopted")
     if dry:
         say("dry run: every check passed, backup made, nothing written")
         return adopted
     img = image + b"\xff" * (-len(image) % BLOCK)
     say(f"writing '{name}' to slot B")
     write(sw, 3, SLOT_B // BLOCK, img)
-    write(sw, 3, 0, b"\0" * BLOCK)  # slot A blank: "Bad Magic", U-Boot goes on to stock until the commit fills A
+    # slot A: block 0 blank ("Bad Magic", U-Boot goes on to stock until the commit fills A); block 1 the handover
+    hand = b"openfw-handover\nurl=%s\nauthkey=%s\n" % (adopted[0].encode(), adopted[1].encode()) if adopted else b""
+    write(sw, 3, 0, b"\0" * BLOCK + hand + b"\xff" * (BLOCK - len(hand)))
     write(sw, 3, FLAG // BLOCK, b"TRY1" + b"\xff" * (BLOCK - 4))
     say("writing the U-Boot env (switch-over point)")
     write(sw, 1, 0, env)
@@ -258,7 +262,7 @@ def install(sw: Switch, image: bytes, backup_dir: Path, reboot: bool = True, dry
     return adopted
 
 
-def confirm(sw: Switch, adopted: tuple[str, str] | None, wait: int = 600) -> None:
+def confirm(sw: Switch, wait: int = 600) -> None:
     t0 = time.monotonic()
     while True:
         try:
@@ -271,9 +275,6 @@ def confirm(sw: Switch, adopted: tuple[str, str] | None, wait: int = 600) -> Non
                               "reboot") from None
             time.sleep(10)
     say(f"open firmware {build} is up")
-    if adopted:
-        sw.run(f"/usr/bin/syswrapper.sh set-adopt {adopted[0]} {adopted[1]}")
-        say(f"controller address handed over: {adopted[0]}")
     sw.run("fw-update confirm")
     for _ in range(30):
         if "done" in sw.text("grep 'fw-update' /tmp/messages | tail -n 1", check=False):
@@ -299,13 +300,12 @@ def main() -> int:
             if not args.confirm_only:
                 image = fetch_image(args.image)
                 out = Path(args.backup or f"us48-backup-{time.strftime('%Y%m%d-%H%M%S')}")
-                adopted = install(Switch(args.host, args.user, args.password, work, "stock"), image, out, dry=args.dry_run)
+                install(Switch(args.host, args.user, args.password, work, "stock"), image, out, dry=args.dry_run)
                 if args.dry_run:
                     return 0
                 time.sleep(30)
-            else:
-                adopted = None
-            confirm(Switch(args.host, "ubnt", "ubnt", work, "open"), adopted)  # the new firmware's default login
+            # the new firmware's default login; its host key is new and not checked, so nothing secret goes this way
+            confirm(Switch(args.host, "ubnt", "ubnt", work, "open"))
         except Refused as e:
             say(f"stopped: {e}")
             return 1

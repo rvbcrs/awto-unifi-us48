@@ -1,0 +1,21 @@
+#!/bin/sh
+# informd-handover STATE: first boot after scripts/install_from_stock.py on a switch that stock had adopted. The installer
+# wrote the controller URL and key into the second 64 KiB block of slot A (kernel0) through its stock SSH session, whose
+# host key it had pinned; the new firmware's host key cannot be checked, so the key does not go over SSH after the
+# reboot. Read only while STATE does not exist yet; the first commit (fw-update) overwrites the block.
+#   block: "openfw-handover\nurl=http://...\nauthkey=<32 hex>\n", then 0xff
+R=${R:-}
+S=$1
+[ -n "$S" ] && [ ! -e "$R$S" ] || exit 0
+K=$(grep '"kernel0"' "$R/proc/mtd" 2>/dev/null | cut -d: -f1)
+[ -n "$K" ] || exit 0
+h=$(dd if="$R/dev/$K" bs=65536 skip=1 count=1 2>/dev/null | head -c 256 | tr -d '\377\000')
+case $h in "openfw-handover"*) ;; *) exit 0 ;; esac
+url=$(echo "$h" | sed -n 's/^url=//p')
+key=$(echo "$h" | sed -n 's/^authkey=//p')
+case $url in http://?*) ;; *) echo "informd-handover: bad url, ignored" >&2; exit 1 ;; esac
+case $url in *[!A-Za-z0-9._:/%-]*) echo "informd-handover: bad url, ignored" >&2; exit 1 ;; esac
+case $key in *[!0-9a-f]* | '') echo "informd-handover: bad key, ignored" >&2; exit 1 ;; esac
+[ ${#key} = 32 ] || { echo "informd-handover: bad key, ignored" >&2; exit 1; }
+(umask 077 && printf 'url=%s\nauthkey=%s\ncfgversion=\ngcm=1\n' "$url" "$key" > "$R$S.tmp") && mv "$R$S.tmp" "$R$S" || exit 1
+echo "informd-handover: adopted by the stock firmware's controller, $url"

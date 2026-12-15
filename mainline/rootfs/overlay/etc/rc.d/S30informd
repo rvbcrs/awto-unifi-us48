@@ -8,5 +8,6 @@
 [ -e /config/informd-off ] && exit 0
 S=/tmp/informd.state
 grep -q ' /config jffs2' /proc/mounts 2>/dev/null && S=/config/informd.state
+informd-handover $S > /dev/kmsg 2>&1	# first boot after an install from an adopted stock switch: its controller
 setsid sh -c "exec informd -s $S -u http://unifi:8080/inform 2>&1 | logger -t informd" < /dev/null > /dev/null 2>&1 &
 echo "informd: started ($S)" > /dev/kmsg

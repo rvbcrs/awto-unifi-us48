@@ -15,6 +15,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install_from_stock as I  # noqa: E402
 
+HANDOVER = Path(__file__).resolve().parent.parent / "mainline/rootfs/overlay/usr/sbin/informd-handover"
+
 
 def uimage(name: str, data: bytes) -> bytes:
     def header(hcrc: int) -> bytes:
@@ -72,7 +74,8 @@ def flash(t: Path) -> dict:
 def main() -> int:
     with tempfile.TemporaryDirectory(dir="/tmp") as d:
         t = Path(d)
-        cid = subprocess.run(["docker", "run", "-d", "--rm", "-v", f"{t}:{t}", "busybox:1.37", "sleep", "600"],
+        cid = subprocess.run(["docker", "run", "-d", "--rm", "-v", f"{t}:{t}", "-v", f"{HANDOVER}:{HANDOVER}:ro",
+                              "busybox:1.37", "sleep", "600"],
                              capture_output=True, text=True, check=True).stdout.strip()
         try:
             sw = lambda: I.Switch("x", "u", "p", t, "stock", ["docker", "exec", "-i", cid, "sh", "-c"], str(t / "root"))  # noqa: E731
@@ -103,7 +106,8 @@ def main() -> int:
             k0 = f["kernel0"]
             assert k0[I.SLOT_B:I.SLOT_B + len(img)] == img
             assert k0[:I.BLOCK] == b"\0" * I.BLOCK and k0[I.FLAG:I.FLAG + I.BLOCK] == b"TRY1" + b"\xff" * (I.BLOCK - 4)
-            assert k0[I.BLOCK:I.SLOT_B] == p["kernel0"][I.BLOCK:I.SLOT_B] and k0[I.FLAG + I.BLOCK:] == p["kernel0"][I.FLAG + I.BLOCK:]
+            assert k0[I.BLOCK:2 * I.BLOCK].startswith(b"openfw-handover\nurl=http://192.0.2.10:8080/inform\nauthkey=" + KEY.encode())
+            assert k0[2 * I.BLOCK:I.SLOT_B] == p["kernel0"][2 * I.BLOCK:I.SLOT_B] and k0[I.FLAG + I.BLOCK:] == p["kernel0"][I.FLAG + I.BLOCK:]
             assert dict(I.env_parse(f["u-boot-env"])) == {**STOCK_ENV, **I.ENV}
             for name in ("u-boot", "shmoo", "kernel1", "cfg", "EEPROM"):
                 assert f[name] == p[name], name
@@ -111,8 +115,20 @@ def main() -> int:
                 assert (t / f"backup/mtd{i}-{name}.bin").read_bytes() == p[name], name
             assert adopted == ("http://192.0.2.10:8080/inform", KEY)
             print("  ok  install: slot B, slot A blank, TRY1, env (stock + A/B, force_bootsel=1), rest untouched, backup")
+            # first boot of the new firmware: informd-handover reads the controller from slot A block 1, once
+            (root / "proc/mtd").write_text('mtd3: 00700000 00010000 "kernel0"\n')
+            (root / "config").mkdir(exist_ok=True)
+            hand = lambda: subprocess.run(["docker", "exec", "-e", f"R={root}", cid, "sh", str(HANDOVER), "/config/informd.state"],  # noqa: E731
+                                          capture_output=True, text=True)
+            r = hand()
+            assert r.returncode == 0 and (root / "config/informd.state").read_text() == \
+                f"url=http://192.0.2.10:8080/inform\nauthkey={KEY}\ncfgversion=\ngcm=1\n", r
+            (root / "config/informd.state").write_text("url=http://other/inform\n")
+            assert hand().returncode == 0 and (root / "config/informd.state").read_text() == "url=http://other/inform\n"
+            print("  ok  first boot: informd-handover takes the controller URL and key over, only without a state")
             fake(root, parts(), adopted=False)
             assert I.install(sw(), IMAGE, t / "backup2", reboot=False) is None
+            assert flash(root)["kernel0"][I.BLOCK:2 * I.BLOCK] == b"\xff" * I.BLOCK  # an old handover is cleared
             print("  ok  install: a stock switch that is not adopted hands nothing over")
 
             fake(root, parts())
