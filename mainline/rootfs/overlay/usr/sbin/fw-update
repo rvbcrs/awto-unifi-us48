@@ -1,0 +1,176 @@
+#!/bin/sh
+# fw-update: firmware updates from the UniFi controller into the US-48 A/B slots (mainline/0041; UnifiFW docs/OTA_PLAN.md).
+#   fw-update feed        newer signed build in the feed? install it (informd runs this when the controller sends "upgrade")
+#   fw-update poll        newer signed build in the feed? -> /run/fw-available (inform-status then reports an older-looking
+#                         version, so the controller offers its ordinary "Update" button; S31fw-commit runs this every 6 h)
+#   fw-update URL        download, check, write slot B (kernel0b), set the trial flag (fwtry), reboot (manual, no signature)
+#   fw-update check FILE  a valid uImage of this firmware for this board? prints its name
+#   fw-update commit      boot time (rc.d/S31fw-commit): running from slot B -> copy it to slot A once the controller answered
+# Feed (tools/fw_release.py in UnifiFW): <feed>/<board>-latest.txt (board, build, name, file, size, sha256), signed in
+# <board>-latest.sig with the key whose public half is /etc/fw-sign.pub; the URL is /config/fw-feed, else /etc/fw-feed.
+# The stock U-Boot boots slot B once when fwtry holds "TRY1" (it erases the flag first), else slot A, else slot B (bootcmd in
+# OTA_PLAN.md 5). So a trial that hangs, panics or never reaches the controller ends in a reboot into the old slot A.
+# Only an image of this firmware for this board is written: uImage magic, header and data CRC, name "<board> <build id> ...".
+# A stock image (not a uImage) or another board's image is refused, so the controller's ordinary "Update" changes nothing.
+# From the feed only a build newer than the running one, from a manifest signed with the built-in key, with matching size
+# and sha256. A manual URL (root over SSH) has no signature check.
+R=${R:-}
+MAX=$((0x6F0000))	# slot B size
+P=/tmp/fw-pending
+grep -q ' /config jffs2' "$R/proc/mounts" 2>/dev/null && P=/config/fw-pending
+P=$R$P
+
+log() { echo "fw-update: $*" >&2; logger -t fw-update "$*" 2>/dev/null; }
+mtd() { n=$(grep "\"$1\"" "$R/proc/mtd" 2>/dev/null | cut -d: -f1); [ -n "$n" ] && echo "$R/dev/$n"; }
+word() { dd if="$1" bs=4 skip=$(($2 / 4)) count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \n'; }
+crc() { crc32 | cut -d' ' -f1; }
+build() { echo "$1" | cut -d' ' -f2; }
+
+board() {
+	case $(tr '\0' ' ' < "$R/proc/device-tree/compatible" 2>/dev/null) in
+	*unifi-us-48-500w*) echo US-48 ;;
+	*unifi-us-24-250w*) echo US-24 ;;
+	esac
+}
+
+check() {	# check FILE|DEV -> name on stdout; reason on stderr and status 1 when not an image for this board
+	f=$1
+	[ "$(word "$f" 0)" = 27051956 ] || { echo "not a firmware image of this project (no uImage header)" >&2; return 1; }
+	sz=$((0x$(word "$f" 12)))
+	[ $((64 + sz)) -le $MAX ] || { echo "image of $((64 + sz)) bytes does not fit the $MAX byte slot" >&2; return 1; }
+	h=$({ head -c 4 "$f"; printf '\0\0\0\0'; dd if="$f" bs=8 skip=1 count=7 2>/dev/null; } | crc)
+	[ "$h" = "$(word "$f" 4)" ] || { echo "header CRC mismatch" >&2; return 1; }
+	d=$(dd if="$f" bs=64 skip=1 2>/dev/null | head -c $sz | crc)
+	[ "$d" = "$(word "$f" 24)" ] || { echo "data CRC mismatch" >&2; return 1; }
+	name=$(dd if="$f" bs=32 skip=1 count=1 2>/dev/null | tr -d '\0')
+	b=$(board)
+	case $name in
+	"$b "[0-9]*) echo "$name" ;;
+	*) echo "image '$name' is not for this board (${b:-unknown})" >&2; return 1 ;;
+	esac
+}
+
+fetch() {	# fetch URL FILE MAX: at most MAX bytes; fails when nothing came or the file is larger
+	${FETCH:-wget -q -T 60 -O -} "$1" | head -c $(($3 + 1)) > "$2"
+	n=$(wc -c < "$2")
+	[ "$n" -gt 0 ] && [ "$n" -le "$3" ]
+}
+
+lock() {
+	A=$(mtd kernel0) B=$(mtd kernel0b) T=$(mtd fwtry)
+	[ -n "$A" ] && [ -n "$B" ] && [ -n "$T" ] || { log "refused: no update slots on this board (kernel0, kernel0b, fwtry)"; return 1; }
+	mkdir "$R/run/fw-update.lock" 2>/dev/null || { log "refused: an update is already running"; return 1; }
+	f=$R/tmp/fw-update.bin m=$R/tmp/fw-latest.txt
+	trap 'rm -rf "$R/run/fw-update.lock" "$f" "$m" "$m.sig"' EXIT
+}
+
+latest() {	# newest signed build in the feed -> $build $file $size $sha; status 1 = none (reason logged), 3 = not newer
+	feed=$(cat "$R/config/fw-feed" 2>/dev/null || cat "$R/etc/fw-feed" 2>/dev/null)
+	[ -n "$feed" ] || { log "no update feed configured (/config/fw-feed or /etc/fw-feed)"; return 1; }
+	[ -s "$R/etc/fw-sign.pub" ] || { log "no signing key in this image (/etc/fw-sign.pub): feed updates disabled"; return 1; }
+	b=$(board)
+	slug=$(echo "$b" | tr -d - | tr A-Z a-z)
+	fetch "$feed/$slug-latest.txt" "$m" 4096 && fetch "$feed/$slug-latest.sig" "$m.sig" 4096 ||
+		{ log "feed $feed: cannot fetch $slug-latest.txt/.sig"; return 1; }
+	${VERIFY:-fw-verify} "$R/etc/fw-sign.pub" "$m" "$m.sig" 2>/dev/null || { log "feed $feed: bad signature on $slug-latest.txt"; return 1; }
+	val() { sed -n "s/^$1=//p" "$m" | head -1; }
+	build=$(val build) file=$(val file) size=$(val size) sha=$(val sha256)
+	bad=
+	[ "$(val board)" = "$b" ] || bad=" board"
+	case $build in '' | *[!0-9]*) bad="$bad build" ;; esac
+	case $size in '' | *[!0-9]*) bad="$bad size" ;; esac
+	case $file in '' | .* | *[!A-Za-z0-9._-]*) bad="$bad file" ;; esac
+	case $sha in *[!0-9a-f]*) bad="$bad sha256" ;; esac
+	[ ${#sha} = 64 ] || bad="$bad sha256"
+	[ -z "$bad" ] || { log "feed: manifest not usable for $b:$bad"; return 1; }
+	own=$(cat "$R/etc/fw-build" 2>/dev/null)
+	[ "$build" -gt "${own:-0}" ] 2>/dev/null || return 3
+}
+
+poll() {
+	m=$R/tmp/fw-poll.txt
+	latest
+	case $? in
+	0) [ -e "$R/run/fw-available" ] || log "build $build is available in the feed (running ${own:-?})"; echo "$build" > "$R/run/fw-available" ;;
+	3) rm -f "$R/run/fw-available" ;;
+	esac
+	rm -f "$m" "$m.sig"
+}
+
+feed() {
+	lock || return 1
+	latest
+	case $? in
+	0) ;;
+	3) log "no newer build in the feed (feed $build, running $own)"; rm -f "$R/run/fw-available"; return 0 ;;
+	*) return 1 ;;
+	esac
+	log "downloading build $build: $feed/$file"
+	fetch "$feed/$file" "$f" $MAX && [ "$(wc -c < "$f")" = "$size" ] || { log "refused: download failed or not $size bytes"; return 1; }
+	[ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sha" ] || { log "refused: sha256 differs from the signed manifest"; return 1; }
+	install_file
+}
+
+install() {
+	url=$1
+	lock || return 1
+	log "downloading $url"
+	fetch "$url" "$f" $MAX || { log "refused: download failed or larger than the slot"; return 1; }
+	install_file
+}
+
+install_file() {	# $f: downloaded image; $A $B $T: slots (lock)
+	name=$(check "$f" 2>&1) || { log "refused: $name"; return 1; }
+	[ "$(build "$name")" != "$(cat "$R/etc/fw-build" 2>/dev/null)" ] || { log "'$name' is already running, nothing to do"; return 0; }
+	log "writing '$name' to slot B ($B)"
+	${FLASHCP:-flashcp} "$f" "$B" || { log "failed: writing slot B"; return 1; }
+	got=$(check "$B" 2>&1) && [ "$got" = "$name" ] || { log "failed: slot B does not read back as '$name': $got"; return 1; }
+	echo "$name" > "$P"
+	${ERASE:-flash_eraseall -q} "$T" && printf TRY1 > "$T" || { log "failed: setting the trial flag"; rm -f "$P"; return 1; }
+	log "rebooting into '$name' (trial boot from slot B)"
+	${REBOOT:-reboot}
+}
+
+commit() {
+	A=$(mtd kernel0) B=$(mtd kernel0b)
+	[ -n "$A" ] && [ -n "$B" ] || return 0
+	own=$(cat "$R/etc/fw-build" 2>/dev/null)
+	na=$(check "$A" 2>/dev/null) nb=$(check "$B" 2>/dev/null)
+	if [ -n "$na" ] && [ "$(build "$na")" = "$own" ]; then	# running slot A
+		[ -e "$P" ] && [ "$(build "$(cat "$P")")" != "$own" ] && log "update to '$(cat "$P")' failed: back on '$na' from slot A"
+		rm -f "$P"
+		return 0
+	fi
+	[ -n "$nb" ] && [ "$(build "$nb")" = "$own" ] || return 0	# a RAM boot: neither slot holds this build
+	why="slot A is damaged"
+	[ -e "$P" ] && why="trial boot"
+	log "running '$nb' from slot B ($why): waiting for an answer from the controller"
+	t=0
+	until [ -e "$R/run/informd.http" ]; do
+		if [ $t -ge "${WAIT:-600}" ]; then
+			[ -e "$P" ] || { log "no answer from the controller after ${t} s; slot A stays as it is"; return 1; }
+			log "trial failed: no answer from the controller after ${t} s, rebooting into slot A"
+			rm -f "$P"
+			${REBOOT:-reboot}
+			return 1
+		fi
+		sleep 5
+		t=$((t + 5))
+	done
+	c=$R/tmp/fw-commit.bin
+	head -c $((64 + 0x$(word "$B" 12))) "$B" > "$c"
+	[ "$(check "$c" 2>/dev/null)" = "$nb" ] || { log "failed: slot B did not read back"; rm -f "$c"; return 1; }
+	log "controller answered: copying '$nb' to slot A"
+	${FLASHCP:-flashcp} "$c" "$A" && [ "$(check "$A" 2>/dev/null)" = "$nb" ] || { log "failed: writing slot A (slot B still boots)"; rm -f "$c"; return 1; }
+	rm -f "$c" "$P"
+	log "update to '$nb' done"
+}
+
+case $1 in
+feed) feed ;;
+poll) poll ;;
+check) check "$2" ;;
+commit) commit ;;
+http://* | https://*) install "$1" ;;
+*) echo "usage: fw-update feed | poll | URL | check FILE | commit" >&2; exit 2 ;;
+esac

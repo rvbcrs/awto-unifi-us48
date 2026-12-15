@@ -1,0 +1,49 @@
+From ab5dff1c6cb7e3d12d4482ccef5e93c99a3f9006 Mon Sep 17 00:00:00 2001
+From: UnifiFW <unififw@localhost>
+Date: Tue, 15 Dec 2026 08:25:44 +0000
+Subject: [PATCH] ARM: dts: broadcom: us-48-500w: Split kernel0 into A/B
+ firmware slots
+
+Split the old kernel0 range (before awto-cfg) into two writable
+firmware slots and a 64 KiB trial flag, so the running system can
+install an update into the inactive slot. The stock U-Boot selects
+the slot (bootcmd with hush and itest); a failed trial boot returns
+to slot A.
+
+Signed-off-by: TODO
+---
+ .../bcm53344-ubnt-unifi-us-48-500w.dts        | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-48-500w.dts b/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-48-500w.dts
+index a6cce8a36..d7691f3e5 100644
+--- a/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-48-500w.dts
++++ b/arch/arm/boot/dts/broadcom/bcm53344-ubnt-unifi-us-48-500w.dts
+@@ -1136,10 +1136,25 @@ partition@d0000 {
+ 				read-only;
+ 			};
+ 
++			/*
++			 * Firmware slots A and B and the trial flag. The stock U-Boot
++			 * boots slot B once when the flag holds "TRY1" (erasing the
++			 * flag first), else slot A, falling back to slot B when slot A
++			 * fails its CRC. Linux writes all three for updates.
++			 */
+ 			partition@e0000 {
+ 				label = "kernel0";
+-				reg = <0xe0000 0xe00000>;
+-				read-only;
++				reg = <0xe0000 0x700000>;
++			};
++
++			partition@7e0000 {
++				label = "kernel0b";
++				reg = <0x7e0000 0x6f0000>;
++			};
++
++			partition@ed0000 {
++				label = "fwtry";
++				reg = <0xed0000 0x10000>;
+ 			};
+ 
+ 			/* Last 1 MiB of the backup slot: writable jffs2 for persistent config */

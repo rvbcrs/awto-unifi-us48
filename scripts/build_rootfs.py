@@ -105,12 +105,18 @@ BUSYBOX_OPTS = {
     "NC": "y", "TIMEOUT": "y", "LSPCI": "y", "MICROCOM": "n", "IFCONFIG": "y", "IP": "y", "IPADDR": "y",
     "IPLINK": "y", "IPROUTE": "y", "FEATURE_IP_ADDRESS": "y", "FEATURE_IP_LINK": "y", "FEATURE_IP_ROUTE": "y",
     "RX": "y", "WATCHDOG": "y", "SHA1_HWACCEL": "n", "SHA256_HWACCEL": "n", "INSMOD": "y", "RMMOD": "y", "LSMOD": "y", "MODPROBE": "y", "DEPMOD": "n", "MODINFO": "n",
-    "HWCLOCK": "n", "UDHCPC": "n", "UDHCPD": "n", "DHCPRELAY": "n", "DUMPLEASES": "n",
-    "INETD": "n", "TELNETD": "n", "TELNET": "n", "FTPD": "n", "HTTPD": "n", "NTPD": "n",
+    "HWCLOCK": "n", "UDHCPD": "n", "DHCPRELAY": "n", "DUMPLEASES": "n",
+    "INETD": "n", "TELNETD": "n", "TELNET": "n", "FTPD": "n", "HTTPD": "n",
     "SH_IS_ASH": "y", "ASH": "y", "ASH_JOB_CONTROL": "y", "FEATURE_EDITING": "y",
     "INIT": "y", "FEATURE_USE_INITTAB": "y", "FEATURE_INIT_SYSLOG": "n", "HALT": "y", "POWEROFF": "y", "REBOOT": "y",
-    "FEATURE_SYSTEMD": "n", "FEATURE_INSTALLER": "n", "PING": "y", "TRACEROUTE": "n", "WGET": "n",
+    "FEATURE_SYSTEMD": "n", "FEATURE_INSTALLER": "n", "PING": "y", "TRACEROUTE": "n",
     "FLASH_ERASEALL": "y",  # first-boot format of /config (awto-cfg, #199)
+    # firmware updates from the controller (usr/sbin/fw-update): download, then write a slot with read-back
+    "WGET": "y", "FEATURE_WGET_HTTPS": "y", "FEATURE_WGET_TIMEOUT": "y", "FLASHCP": "y",
+    # UniFi adoption on an ordinary LAN: DHCP address (us24-bringup IP=dhcp, /usr/share/udhcpc/default.script) and the
+    # controller's NTP servers (cfg-apply ntpclient.*); no DHCP or NTP server
+    "UDHCPC": "y", "FEATURE_UDHCPC_ARPING": "y", "FEATURE_UDHCPC_SANITIZEOPT": "y",
+    "UDHCPC_DEFAULT_SCRIPT": '"/usr/share/udhcpc/default.script"', "NTPD": "y", "FEATURE_NTPD_SERVER": "n",
 }
 
 
@@ -248,6 +254,9 @@ def build_busybox(jobs: int, stage: Path, regen: bool = False) -> None:
 
 def build_dropbear(jobs: int, stage: Path) -> None:
     src = unpack(DROPBEAR, WORK / "src")
+    # The UniFi controller adopts over SSH with sshj limited to the "ssh-rsa" host key algorithm (SHA-1 signatures;
+    # UniFi Network 10.0.162 core.jar devmgr: setKeyAlgorithms(SSHRSA)). Dropbear has that off by default.
+    (src / "localoptions.h").write_text("#define DROPBEAR_RSA_SHA1 1\n")
     cc = " ".join(cc_cmd())
     run(["./configure", "--host=arm-linux-gnueabi", "--disable-zlib", "--disable-pam", "--disable-lastlog",
          "--disable-utmp", "--disable-utmpx", "--disable-wtmp", "--disable-wtmpx", "--disable-loginfunc",
@@ -435,6 +444,24 @@ def build_tools(jobs: int, stage: Path) -> None:
     log("tools staged: " + ", ".join(f"{n} {(dst / n).stat().st_size} B" for n in ("memtester", "tinymembench", "cyclictest", "us48bench", "rngtest", "pktblast")))
 
 
+def build_informd(stage: Path) -> None:
+    """tools/informd.c (open UniFi inform agent, static, no libraries) -> /usr/sbin/informd (selftest: informd -T)."""
+    dst = stage / "usr/sbin/informd"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    run([*cc_cmd(), "-std=c11", "-Wall", "-Wextra", "-Werror", "-o", str(dst), str(ROOT / "tools/informd.c")])
+    run([f"{CROSS}strip", str(dst)])
+
+
+def build_fw_verify(stage: Path) -> None:
+    """tools/fw-verify.c (Ed25519 check of the update manifest, TweetNaCl) -> /usr/sbin/fw-verify (selftest: fw-verify -T).
+    The two -Wno- cover the unchanged TweetNaCl source (tools/tweetnacl/)."""
+    dst = stage / "usr/sbin/fw-verify"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    run([*cc_cmd(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-Wno-unterminated-string-initialization",
+         "-o", str(dst), str(ROOT / "tools/fw-verify.c")])
+    run([f"{CROSS}strip", str(dst)])
+
+
 def write_conf(stage: Path) -> None:
     """/etc/us48.conf (sourced by us48-health + us48-selftest): netdev roles and register addresses from hwdb, expected CPU MHz."""
     sys.path.insert(0, str(ROOT / "scripts"))
@@ -478,15 +505,26 @@ def build(stage: Path, jobs: int = os.cpu_count() or 4, tools: bool = False) -> 
     (stage / "etc").mkdir(exist_ok=True)
     build_lldpd(jobs, stage)
     install_sfpwatch(stage)
+    build_informd(stage)
+    build_fw_verify(stage)
     if tools:
         build_tools(jobs, stage)
     shutil.copytree(SRC / "overlay", stage, symlinks=True, dirs_exist_ok=True)
     write_conf(stage)
-    keys = SRC / "authorized_keys"
+    if os.environ.get("US48_RAMTEST"):  # RAM-test image: rc.sh leaves the awto-cfg flash partition alone
+        (stage / "etc/ramtest").touch()
+    # US48_AUTHORIZED_KEYS: the builder's own keys in place of the repository's (whoever holds a key is root on the switch)
+    keys = Path(os.environ.get("US48_AUTHORIZED_KEYS") or SRC / "authorized_keys")
     shutil.copy2(keys, stage / "root/.ssh/authorized_keys")
     (stage / "root").chmod(0o700)
     (stage / "root/.ssh").chmod(0o700)
     (stage / "root/.ssh/authorized_keys").chmod(0o600)
+    # Firmware updates from a feed (usr/sbin/fw-update): the public half of the release signing key and the feed URL.
+    # Without the key the switch installs no update from a feed; without a URL it needs /config/fw-feed.
+    for env, name in (("US48_FW_PUBKEY", "fw-sign.pub"), ("US48_FW_FEED", "fw-feed")):
+        v = os.environ.get(env)
+        if v:
+            (stage / "etc" / name).write_text(Path(v).read_text() if env == "US48_FW_PUBKEY" else v.strip() + "\n")
     size = sum(f.stat().st_size for f in stage.rglob("*") if f.is_file() and not f.is_symlink())
     log(f"rootfs staged in {stage}: {size} B of files (before modules/firmware)")
 

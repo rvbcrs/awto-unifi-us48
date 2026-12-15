@@ -63,11 +63,16 @@ BRANCH = os.environ.get("US48_KERNEL_BRANCH", f"awto/us48/mainline-{BASE}")  # a
 # tag fetch: objects mostly in the store already, ~300 MB worst case at >=1 MB/s; checkout of ~96k files ~60 s
 FETCH_TIMEOUT, WORKTREE_TIMEOUT = 600, 300
 DTB = "broadcom/bcm53344-ubnt-unifi-us-48-500w.dtb"
+# More boards: same zImage + initramfs, own appended DTB (the rootfs picks its scripts from the DT compatible).
+# output prefix -> (DTB, image name prefix)
+EXTRA_BOARDS = {"us24": ("broadcom/bcm53344-ubnt-unifi-us-24-250w.dtb", "US-24")}
 CROSS = "arm-linux-gnu-"  # dnf: gcc-arm-linux-gnu binutils-arm-linux-gnu
 VENV = ROOT / "tmp/dtschema-venv"
 VENV_BIN = VENV / "bin"
 DTSCHEMA_PIN = "2026.9"  # PyPI release >= 2 weeks old; kernel needs >= 2024.4 (#141)
-SLOT_BYTES = 0xC00000  # dev.py SLOTS["linux"]: 12 MiB (awto-cfg after it, #199)
+SLOT_BYTES = 0x6F0000  # US-48 A/B update slots (mainline/0041): slot B is the smaller one
+# Build id: in /etc/fw-build and in the uImage name, so a booted image can tell which flash slot holds it (fw-commit).
+BUILD_ID = os.environ.get("US48_BUILD_ID") or time.strftime("%y%m%d%H%M", time.gmtime())
 LOADADDR = "0x00018000"  # stock U-Boot writes ATAGs at 0x8000 after copying the image (docs/uboot.md)
 NICE = ["nice", "-n", "19", "ionice", "-c3"]
 
@@ -294,6 +299,7 @@ def stage_rootfs() -> str:
     """mainline/rootfs (busybox + dropbear + overlay) + firmware + a /dev/console node; returns the INITRAMFS_SOURCE value."""
     stage = STAGE
     build_rootfs.build(stage, os.cpu_count() or 4, tools=PROFILE == "debug")  # test tools (#84): debug image only
+    (stage / "etc/fw-build").write_text(BUILD_ID + "\n")
     for name in ("us48-a2.elf", "us48-a2-bustest.elf", "us48-a2-bustest-nommu.elf"):	# scripts/build_a2fw.py; remoteproc loads /lib/firmware/<name>
         fw = ROOT / "tmp/a2fw" / name
         if fw.exists():
@@ -460,8 +466,12 @@ def pack() -> Path:
     cat.write_bytes(zimage.read_bytes() + dtb.read_bytes())
     out = OUTDIR / f"us48-mainline-{PROFILE}.bin"
     ver = (BUILD / "include/config/kernel.release").read_text().strip()
-    out.write_bytes(uimage(cat.read_bytes(), f"US-48 mainline {ver}"))
+    out.write_bytes(uimage(cat.read_bytes(), f"US-48 {BUILD_ID} {ver}"))  # 31 chars kept: id first, "-norm" survives
     log(f"output: {out.relative_to(ROOT)} ({out.stat().st_size} bytes), zImage {zimage.stat().st_size}, dtb {dtb.stat().st_size}")
+    for prefix, (xdtb, xname) in EXTRA_BOARDS.items():
+        xout = OUTDIR / f"{prefix}-mainline-{PROFILE}.bin"
+        xout.write_bytes(uimage(zimage.read_bytes() + (boot / "dts" / xdtb).read_bytes(), f"{xname} {BUILD_ID} {ver}"))
+        log(f"output: {xout.relative_to(ROOT)} ({xout.stat().st_size} bytes), dtb {(boot / 'dts' / xdtb).stat().st_size}")
     if out.stat().st_size > SLOT_BYTES:
         msg = f"{out.name} {out.stat().st_size} B exceeds the {SLOT_BYTES} B kernel0 linux slot"
         if PROFILE == "normal":
@@ -525,7 +535,7 @@ def main() -> int:
     build_modules(a.jobs)
     write_initramfs_list(STAGE)  # now includes the modules
     t0 = time.monotonic()
-    kmake("zImage", DTB, jobs=a.jobs)
+    kmake("zImage", DTB, *[d for d, _ in EXTRA_BOARDS.values()], jobs=a.jobs)
     log(f"make done in {time.monotonic() - t0:.0f} s")
     rel = (BUILD / "include/config/kernel.release").read_text().strip()
     if not (STAGE / "lib/modules" / rel).is_dir():  # rc scripts insmod from /lib/modules/<running release>

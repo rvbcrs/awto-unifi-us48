@@ -1,0 +1,5 @@
+#!/bin/sh
+# Firmware updates (usr/sbin/fw-update). commit: after a trial boot from slot B, copy it to slot A once the controller has
+# answered, else reboot into slot A after 10 minutes. poll: 10 minutes after boot, then every 6 hours, look for a newer
+# signed build in the update feed (the controller then offers its ordinary "Update"). In the background.
+setsid sh -c 'fw-update commit; sleep 600; while :; do fw-update poll; sleep 21600; done' < /dev/null > /dev/null 2>&1 &
