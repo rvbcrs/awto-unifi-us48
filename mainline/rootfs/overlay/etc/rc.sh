@@ -34,6 +34,15 @@ M=$(grep '"awto-cfg"' /proc/mtd | cut -d: -f1)
 # RAM-test image (built with US48_RAMTEST=1, marker /etc/ramtest): for a unit that is not installed for this firmware,
 # where this region is part of the stock kernel0 slot. /config stays in RAM; the partition is neither mounted nor formatted.
 [ -e /etc/ramtest ] && { M=; echo "rc: RAM-test image, awto-cfg untouched, /config in RAM" > /dev/kmsg; }
+# A RAM boot (U-Boot loady + bootm: scripts/install_serial.py, ramboot) runs a build that is in neither slot: on a switch
+# that still has stock firmware the awto-cfg region is part of the stock kernel0 slot, so nothing is mounted or
+# formatted before the installer has a backup. Slot headers only: uImage name "<board> <build> ..." at byte 32.
+B=$(cat /etc/fw-build 2>/dev/null) inslot=
+for s in kernel0 kernel0b; do
+	d=$(grep "\"$s\"" /proc/mtd | cut -d: -f1)
+	[ -n "$d" ] && dd if=/dev/$d bs=64 count=1 2>/dev/null | tail -c 32 | tr -d '\000' | grep -q "^[^ ]* $B " && inslot=1
+done
+[ -n "$M" ] && [ -z "$inslot" ] && { M=; echo "rc: RAM boot (build $B is in neither slot): awto-cfg untouched, /config in RAM" > /dev/kmsg; }
 if [ -n "$M" ]; then
 	mount -t jffs2 $M /config 2>/dev/null
 	if [ ! -e /config/.awto-cfg ]; then
