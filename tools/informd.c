@@ -316,8 +316,10 @@ static uint8_t *pack(const uint8_t mac[6], const uint8_t key[16], int gcm, const
 	return p;
 }
 
-/* decrypted, NUL-terminated payload (malloc'd), or NULL with *err set */
-static char *unpack(const uint8_t *p, size_t n, const uint8_t key[16], int *flags, const char **err)
+/* decrypted, NUL-terminated payload (malloc'd), or NULL with *err set. As stock mcad: the answer must be encrypted, in
+ * the mode the request used (gcm), else "Decrypt Error" (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 2.4); a plaintext or
+ * CBC answer to a GCM request is someone else's. */
+static char *unpack(const uint8_t *p, size_t n, const uint8_t key[16], int gcm, int *flags, const char **err)
 {
 	size_t len, m;
 	char *out;
@@ -331,6 +333,8 @@ static char *unpack(const uint8_t *p, size_t n, const uint8_t key[16], int *flag
 		return *err = "length field does not match", NULL;
 	if (*flags & (F_ZLIB | F_SNAPPY))
 		return *err = "compressed answer, not supported", NULL;
+	if ((*flags & (F_ENC | F_GCM)) != (F_ENC | (gcm ? F_GCM : 0)))
+		return *err = gcm ? "answer not GCM encrypted, refused" : "answer not CBC encrypted, refused", NULL;
 	if (!(out = malloc(len + 1)))
 		return *err = "out of memory", NULL;
 	memcpy(out, p + 40, len);
@@ -347,7 +351,7 @@ static char *unpack(const uint8_t *p, size_t n, const uint8_t key[16], int *flag
 			diff |= tag[i] ^ p[40 + m + i];
 		if (diff)
 			return free(out), *err = "GCM tag mismatch (wrong key?)", NULL;
-	} else if (*flags & F_ENC) {
+	} else {
 		unsigned pad;
 		int bad = 0;
 
@@ -945,7 +949,7 @@ static int inform(const uint8_t key[16], char **msg)
 		const char *err;
 		int fl;
 
-		if (!(*msg = unpack(resp, rn, key, &fl, &err)))
+		if (!(*msg = unpack(resp, rn, key, S.gcm, &fl, &err)))
 			say("200 but undecodable: %s", err);
 	}
 	close(fd);
@@ -1001,11 +1005,17 @@ static int selftest(void)
 	for (int gcm = 0; gcm < 2; gcm++) {
 		uint8_t *p = pack(mac, key, gcm, pt, n, &pn);
 
-		if (!(s = unpack(p, pn, key, &fl, &err)) || strcmp(s, pt) || fl != (F_ENC | gcm * F_GCM))
+		if (!(s = unpack(p, pn, key, gcm, &fl, &err)) || strcmp(s, pt) || fl != (F_ENC | gcm * F_GCM))
 			return say("selftest: round trip gcm=%d", gcm), 1;
 		free(s);
+		if ((s = unpack(p, pn, key, !gcm, &fl, &err)))
+			return say("selftest: answer in the other mode accepted gcm=%d", gcm), 1;
+		p[15] &= ~F_ENC;
+		if ((s = unpack(p, pn, key, gcm, &fl, &err)))
+			return say("selftest: unencrypted answer accepted gcm=%d", gcm), 1;
+		p[15] |= F_ENC;
 		p[pn - 1] ^= 1;
-		if ((s = unpack(p, pn, key, &fl, &err)) && !strcmp(s, pt))
+		if ((s = unpack(p, pn, key, gcm, &fl, &err)) && !strcmp(s, pt))
 			return say("selftest: tampered packet accepted gcm=%d", gcm), 1;
 		free(s);
 		free(p);
