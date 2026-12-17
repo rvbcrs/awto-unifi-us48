@@ -10,7 +10,7 @@
 - Log: tmp/logs/build_rootfs.log.
 
 - nft (nftables 1.1.7, static, mini-gmp) is staged in both profiles; cached in tmp/rootfs/tools-bin/nft.
-- bridge (iproute2 7.3.0, static) likewise, /usr/sbin/bridge; cached in tmp/rootfs/tools-bin/bridge.
+- bridge + tc (iproute2 7.3.0, static) likewise, /usr/sbin/{bridge,tc}; cached in tmp/rootfs/tools-bin/.
 - lldpd (1.0.23, static, #198) /usr/sbin/lldpd + lldpcli; S07us48-lldpd starts it.
 - sfpwatch (awto-sfp-core sfpwatch/, POSIX sh) /usr/sbin/sfpwatch + generated /etc/sfpwatch.conf; S08us48-sfpwatch starts it (#139).
 - ethtool (7.2, static, netlink via libmnl) likewise, /usr/sbin/ethtool (SFP `ethtool -m`, #21); cached in tmp/rootfs/tools-bin/ethtool.
@@ -312,22 +312,25 @@ def static_only(f: Path) -> None:
 
 
 def build_bridge(jobs: int, stage: Path) -> None:
-    """iproute2 `bridge` static against musl, built once into TOOLS_BIN (delete to rebuild); busybox has no bridge applet."""
+    """iproute2 `bridge` + `tc` static against musl, built once into TOOLS_BIN (delete to rebuild); busybox has neither."""
     TOOLS_BIN.mkdir(parents=True, exist_ok=True)
-    if not (TOOLS_BIN / "bridge").exists():
+    tools = (("bridge", "bridge/bridge"), ("tc", "tc/tc"))  # tc: flower offload into the FP (docs/fp-offload.md, #241)
+    if not all((TOOLS_BIN / n).exists() for n, _ in tools):
         src = unpack(IPROUTE2, WORK / "src")
-        # PKG_CONFIG_LIBDIR empty: configure must not pick up host libs (libmnl, libelf, libcap, selinux)
+        # PKG_CONFIG_LIBDIR empty: no host libs (libmnl, libelf, libcap, selinux); SHARED_LIBS=n: tc finds flower etc. without dlsym
         env = dict(os.environ, CC=" ".join(cc_cmd()), AR=f"{CROSS}ar", PKG_CONFIG_LIBDIR=str(WORK / "no-pkgconfig"))
         run(["./configure"], cwd=src, env=env)
-        run(["make", f"-j{jobs}", "SUBDIRS=lib bridge", "SHARED=0", "LDFLAGS=-static", f"CC={env['CC']}", f"AR={CROSS}ar"],
+        run(["make", f"-j{jobs}", "SUBDIRS=lib bridge tc", "SHARED=0", "SHARED_LIBS=n", "LDFLAGS=-static", f"CC={env['CC']}", f"AR={CROSS}ar"],
             cwd=src, env=env)
-        run([f"{CROSS}strip", str(src / "bridge/bridge")])
-        shutil.copy2(src / "bridge/bridge", TOOLS_BIN / "bridge")
-    static_only(TOOLS_BIN / "bridge")
+        for n, rel in tools:
+            run([f"{CROSS}strip", str(src / rel)])
+            shutil.copy2(src / rel, TOOLS_BIN / n)
     dst = stage / "usr/sbin"
     dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(TOOLS_BIN / "bridge", dst / "bridge")
-    log(f"bridge staged: {(dst / 'bridge').stat().st_size} B")
+    for n, _ in tools:
+        static_only(TOOLS_BIN / n)
+        shutil.copy2(TOOLS_BIN / n, dst / n)
+        log(f"{n} staged: {(dst / n).stat().st_size} B")
 
 
 def build_ethtool(jobs: int, stage: Path) -> None:

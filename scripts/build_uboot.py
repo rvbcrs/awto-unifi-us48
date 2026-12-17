@@ -254,7 +254,7 @@ def run(cmd, cwd=None) -> int:
             time.sleep(1)
             now = time.monotonic()
             if now - last[0] > STALL_S:
-                why.append(f"stall: no output for {STALL_S} s, last line {tail[-1].strip()!r}, "
+                why.append(f"stall: no output for {STALL_S} s, last line {tail[-1].strip() if tail else '(none)'!r}, "
                            f"loadavg {os.getloadavg()[0]:.1f}")
             elif now - t0 > BUILD_CAP_S:
                 why.append(f"overall cap {BUILD_CAP_S} s exceeded")

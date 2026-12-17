@@ -145,8 +145,13 @@ static bool sw_stacked;			/* stacking tables written on both units (us48_sw_stac
 #define HG_P1			29
 #define HG_PHYS(lp)		((lp) == HG_P0 ? 30 : 32)
 #define HG_BASE			26	/* HiGig port bitmaps (MODPORT_MAP, HG_TRUNK_BITMAP): bit = lport - 26 */
-#define HG_TRUNK		1	/* PORT_TAB.HIGIG_TRUNK_ID of 28/29 (unit 0 cold init = stock) */
+#define HG_TRUNK		1	/* PORT_TAB.HIGIG_TRUNK_ID of 28/29 (stock value) */
 #define PT_MY_MODID		FLD(40, 7)
+#define PT_PORT_TYPE		FLD(36, 2)	/* 1 = HiGig, from the SDK port init */
+#define PT_HIGIG_TRUNK		FLD(51, 1)
+#define PT_HIGIG_TRUNK_ID	FLD(52, 1)
+#define PT_HIGIG2		FLD(55, 1)
+#define EP_HIGIG2		FLD(2, 1)
 #define EGR_PORT(lp)		(0x04000900 | (lp))	/* EPIPE register: PORT_TYPE 0:2, HIGIG2 2, MY_MODID 9:7 */
 #define EP_MY_MODID		FLD(9, 7)
 #define MODPORT_MAP_SW(m)	(0x44180000 + (m))	/* IPIPE, 1 w: HIGIG_PORT_BITMAP 0:4, EVEN_PARITY 7 */
@@ -1293,10 +1298,10 @@ static int reg_set(struct us48_cmic *u, u32 blk, u32 a, u32 v)
 }
 
 /*
- * Stacking tables of one unit (peer = the other unit's module id). Unit 0 holds most from its cold init (stock replay);
- * written on both so neither depends on it. HiGig port entries of unit 1 = unit 0's with its own MY_MODID.
+ * Stacking tables of one unit (peer = the other unit's module id), the same on both units: HiGig2 encapsulation and trunk
+ * membership of 28/29 (stock: bcm_port_encap_set + HiGig trunk, unit 0 trace C1), trunk group, module port map.
  */
-static int stack_unit(struct us48_cmic *u, struct us48_cmic *u0, u8 peer)
+static int stack_unit(struct us48_cmic *u, u8 peer)
 {
 	u32 e[8], mp = BIT(HG_P1 - HG_BASE), hb = BIT(HG_P0 - HG_BASE) | BIT(HG_P1 - HG_BASE), one = 1, link[2];
 	u32 grp = HG_RTAG | HG_P0 << 3 | HG_P1 << 8 | HG_P0 << 13 | HG_P1 << 18;
@@ -1313,16 +1318,19 @@ static int stack_unit(struct us48_cmic *u, struct us48_cmic *u0, u8 peer)
 	for (lp = HG_P0; lp <= HG_P1 && !ret; lp++) {
 		u32 ep;
 
-		ret = mrd(u0, BLK_IPIPE, PORT_TAB(lp), e, 8) ?:
-		      bcm_cmic_reg_read(&u0->cu, BLK_EPIPE, EGR_PORT(lp), &ep, 1, NULL);
+		ret = mrd(u, BLK_IPIPE, PORT_TAB(lp), e, 8) ?: bcm_cmic_reg_read(&u->cu, BLK_EPIPE, EGR_PORT(lp), &ep, 1, NULL);
 		if (ret)
 			break;
-		if (ent_get(e, FLD(36, 2)) != 1 || !ent_get(e, FLD(55, 1)) || ent_get(e, FLD(52, 1)) != HG_TRUNK) {
-			dev_err(u->dev, "stack: unit 0 PORT_TAB[%d] not HiGig2 trunk %d: %*ph\n", lp, HG_TRUNK, 32, e);
+		if (ent_get(e, PT_PORT_TYPE) != 1) {
+			dev_err(u->dev, "stack: PORT_TAB[%d] not a HiGig port: %*ph\n", lp, 32, e);
 			return -EINVAL;
 		}
 		ent_put(e, PT_MY_MODID, u->modid);
+		ent_put(e, PT_HIGIG2, 1);
+		ent_put(e, PT_HIGIG_TRUNK, 1);
+		ent_put(e, PT_HIGIG_TRUNK_ID, HG_TRUNK);
 		ent_put(&ep, EP_MY_MODID, u->modid);
+		ent_put(&ep, EP_HIGIG2, 1);
 		ret = mwr(u, BLK_IPIPE, PORT_TAB(lp), e, 8) ?: bcm_cmic_reg_write(&u->cu, BLK_EPIPE, EGR_PORT(lp), &ep, 1) ?:
 		      mwr(u, BLK_EPIPE, EGR_ENABLE(HG_PHYS(lp)), &one, 1);
 	}
@@ -1350,7 +1358,7 @@ int us48_sw_stack_up(struct us48_cmic *u0, struct us48_cmic *u1)
 			ret = -EBUSY;	/* joined before the stack: its hwdom would change under the bridge */
 	if (!ret && (sw_units[0] != u0 || sw_units[1] != u1))
 		ret = -ENODEV;
-	ret = ret ?: stack_unit(u0, u0, u1->modid) ?: stack_unit(u1, u0, u0->modid);
+	ret = ret ?: stack_unit(u0, u1->modid) ?: stack_unit(u1, u0->modid);
 	if (!ret)
 		sw_stacked = true;
 	rtnl_unlock();
@@ -2084,6 +2092,10 @@ static int sw_netdev_event(struct notifier_block *nb, unsigned long event, void 
 	struct netdev_notifier_changeupper_info *info = ptr;
 	struct us48_port *p;
 
+	if (event == NETDEV_UNREGISTER && us48_is_port(dev)) {
+		us48_fp_port_gone(netdev_priv(dev));
+		return NOTIFY_DONE;
+	}
 	if ((event != NETDEV_PRECHANGEUPPER && event != NETDEV_CHANGEUPPER) || !us48_is_port(dev) ||
 	    !netif_is_bridge_master(info->upper_dev))
 		return NOTIFY_DONE;

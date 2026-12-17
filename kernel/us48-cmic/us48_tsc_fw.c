@@ -34,7 +34,9 @@
 /* OM limits (bcmi_tsc_xgxs_firmware_set.c / drv.c, not measured here), 1 ms steps: expiry logs op + limit and aborts. */
 #define DL_INIT_MS		200
 #define CRC_CALC_MS		100
-#define PLL_LOCK_MS		200
+#define PLL_LOCK_MS		52	/* per sequencer run: measured lock x 1.25, expiry restarts the run (#235) */
+#define PLL_TRIES		3	/* sequencer runs per PLL lock: first + 2 restarts (#235) */
+#define TSC_SETUP_START_SEQ	BIT(7)
 /* Stage 0 resets the analog of our two lanes; OM resets the primary lane only (I: lanes 0 and 2 share one load). */
 #define STAGE0_LANE_MASK	0x5
 #define NLANES			4
@@ -132,6 +134,45 @@ static int tsc_poll(struct us48_cmic *u, u16 reg, u16 mask, bool set, unsigned i
 	}
 	dev_err(u->dev, "tsc %s: reg %04x = %04x after %lld ms (limit %u ms)\n", what, reg, v,
 		ktime_ms_delta(ktime_get(), t0), limit_ms);
+	return -ETIMEDOUT;
+}
+
+/*
+ * PLL calibration sometimes ends without PLLSEQPASS (ANAPLL_STATUS e200/6200/4000, #235): restart the sequencer
+ * (OM speed_set order: START_SEQUENCER 0, 1 ms, 1) and poll again. No early exit on PLLSEQDONE: a200 seen 4 ms into a run.
+ */
+static int tsc_pll_lock(struct us48_cmic *u)
+{
+	ktime_t t0 = ktime_get(), t = t0;
+	u16 v = 0;
+	int try, i;
+
+	for (try = 0; try < PLL_TRIES; try++) {
+		if (try) {
+			dev_warn(u->dev, "tsc PLL lock: reg %04x = %04x after %lld us, restarting the sequencer (try %d of %d)\n",
+				 TSC_PLLSTAT_REG, v, ktime_us_delta(ktime_get(), t), try + 1, PLL_TRIES);
+			if (tsc_rmw_one(u, &(struct tsc_step){ .reg = TSC_SETUP_REG, .mask = TSC_SETUP_START_SEQ }, 0))
+				return -EIO;
+			tsc_delay(1000);
+			if (tsc_rmw_one(u, &(struct tsc_step){ .reg = TSC_SETUP_REG, .mask = TSC_SETUP_START_SEQ,
+							      .val = TSC_SETUP_START_SEQ }, 0))
+				return -EIO;
+		}
+		if (tsc_set_aer(u, 0))
+			return -EIO;
+		t = ktime_get();
+		for (i = 0; i < PLL_LOCK_MS; i++) {
+			if (us48_tsc_rd(u, TSC_PLLSTAT_REG, &v))
+				return -EIO;
+			if (v & TSC_PLLSTAT_PASS) {
+				dev_info(u->dev, "tsc: PLL locked in %lld us (try %d)\n", ktime_us_delta(ktime_get(), t), try + 1);
+				return 0;
+			}
+			tsc_delay(1000);
+		}
+	}
+	dev_err(u->dev, "tsc PLL lock: reg %04x = %04x, %d tries in %lld ms (limit %u ms each)\n", TSC_PLLSTAT_REG, v,
+		PLL_TRIES, ktime_ms_delta(ktime_get(), t0), PLL_LOCK_MS);
 	return -ETIMEDOUT;
 }
 
@@ -235,7 +276,7 @@ static int tsc_run(struct us48_cmic *u, const struct tsc_step *st, int n, u8 lan
 			ret = tsc_download(u, fw);
 			break;
 		case TSC_PLL:
-			ret = tsc_poll(u, TSC_PLLSTAT_REG, TSC_PLLSTAT_PASS, true, PLL_LOCK_MS, "PLL lock");
+			ret = tsc_pll_lock(u);
 			break;
 		case TSC_CRC:
 			ret = tsc_poll(u, TSC_CRC_REG, 0xffff, true, CRC_CALC_MS, "ucode CRC");

@@ -271,6 +271,12 @@ int us48_zc_setup_tc(struct net_device *nd, enum tc_setup_type type, void *type_
 void us48_zc_unit_init(struct us48_cmic *u);		/* end of probe */
 void us48_zc_unit_exit(struct us48_cmic *u);		/* start of remove: flows of the unit gone, maps undone */
 
+/* Ingress FP offload of per-port flower rules (us48_cmic_fp.c, #241); ndo_setup_tc = us48_setup_tc (FT -> zc). */
+int us48_setup_tc(struct net_device *nd, enum tc_setup_type type, void *type_data);
+void us48_fp_unit_exit(struct us48_cmic *u);
+int us48_fp_sys_init(struct us48_cmic *u);		/* system slice: CPU queue classes (us48_cmic_cpuq.c) */		/* start of remove: the unit's rules out of the hardware */
+void us48_fp_port_gone(struct us48_port *p);		/* NETDEV_UNREGISTER of a port (incl. netns move) */
+
 /* Table parity/ECC error detection (us48_cmic_ser.c, docs/ser.md, #219): probe end / remove; unit 1 INTx hook; ethtool -S. */
 void us48_ser_unit_init(struct us48_cmic *u);
 void us48_ser_unit_exit(struct us48_cmic *u);
@@ -413,6 +419,9 @@ void us48_led_chain_cfg(struct us48_cmic *u);	/* XLPORT LED chain delay, after a
 /* Storm control meters (us48_cmic_storm.c, docs/storm-control.md, #221): programmed per unit at probe; per-port sysfs group. */
 extern struct attribute *us48_storm_attrs[];
 void us48_storm_unit_init(struct us48_cmic *u);
+/* CPU protection (docs/cpu-protect.md, #241): CPU queue = internal priority (CPU_COS_MAP rows); floods stay at 0. */
+void us48_cpuq_unit_init(struct us48_cmic *u);
+int us48_for_each_unit(int (*fn)(struct us48_cmic *u, void *arg), void *arg);
 void us48_prof_unit_init(struct us48_cmic *u);
 /* switchdev L2 offload, stage 1 (us48_cmic_sw.c, docs/switchdev.md); rtnl held unless noted. */
 #if IS_ENABLED(CONFIG_NET_SWITCHDEV)

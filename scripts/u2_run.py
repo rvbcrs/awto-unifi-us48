@@ -2,6 +2,7 @@
 """u2_run — power-cycle the board, catch the awto-uboot 1 s autoboot window, run commands at the prompt.
 
 Usage: u2_run.py [--no-cycle | --reboot] [--stay] "cmd" ["cmd" ...]   (reply per command printed; log tmp/logs/u2_run.log)
+  cmd "@window": catch the next awto-uboot autoboot window (after `bootm` of a RAM-loaded uboot-2 image) and continue there
   --reboot  type `reboot` into the Linux shell on the console instead of cycling the relay (the relay no longer powers the board, 2026-12-06)
 Spaces every 20 ms from the awto-uboot banner until the prompt (same rule as dev.py _listen).
 """
@@ -44,6 +45,11 @@ def catch_window(s: console.Session, cycle: bool = True, reboot: str = "") -> bo
         s.buf = b""
         subprocess.run(RELAY + ["on"], check=True, capture_output=True)
         window = WINDOW_S
+    return wait_banner(s, window)
+
+
+def wait_banner(s: console.Session, window: float) -> bool:
+    """Space every 20 ms from the next awto-uboot banner until its prompt; False on window expiry."""
     t0 = time.monotonic()
     while time.monotonic() - t0 < window:
         s._pump(0.02)
@@ -76,8 +82,19 @@ def main() -> int:
     s.buf = b""
     s.read_idle(0.3, 1.0)
     rep = [out.decode(errors="replace")]
-    for c in cmds:
+    for k, c in enumerate(cmds):
         t = time.monotonic()
+        if k + 1 < len(cmds) and cmds[k + 1] == "@window":  # no prompt comes back: go straight to the window
+            s.send_line(c)
+            rep.append(f"--- {c!r} (sent, next: @window)")
+            continue
+        if c == "@window":  # after a chain `bootm` of another uboot-2: catch its autoboot window
+            ok = wait_banner(s, WINDOW_S)
+            rep.append(f"--- @window ({time.monotonic() - t:.2f} s): {'prompt' if ok else 'NO PROMPT'}\n{s.buf[-2000:].decode(errors='replace')}")
+            s.buf = b""
+            if not ok:
+                break
+            continue
         s.send_line(c)
         while time.monotonic() - t < CMD_CAP_S and not s.buf.endswith(b"awto-uboot> "):
             s._pump(0.01)

@@ -191,6 +191,7 @@ struct bcm_hr2_cfg {
 	const s8 *p2l;			/* physical -> logical port, -1 unused (SDK soc_hu2_get_port_mapping) */
 	unsigned int nphys;
 	u32 hg_pbmp;			/* logical ports in HiGig mode (SDK IS_HG_PORT) */
+	u32 xl_1g_pbmp;			/* TSC ports with SDK port_speed_max 1000 (else 10G) */
 	u16 xq_aging_ms[8];		/* SDK property mmu_xq_aging.cos<n>, 0 = aging off */
 	const struct bcm_hr2_gport *ge;	/* GE ports ascending (SDK IS_GE_PORT && !IS_XL_PORT) */
 	unsigned int nge;
@@ -198,6 +199,7 @@ struct bcm_hr2_cfg {
 	bool tsc_gt1g;			/* any TSC port above 1G: SDK core clock 135 MHz */
 	u8 config_id;			/* SDK property bcm5615x_config (hu2_config_id) */
 	u32 blks;			/* GPORT/XLPORT S-channel blocks (BIT(blk)) A7/A8 write; the replay never wrote the others */
+	u32 mib_blks;			/* XLPORT blocks whose MIB counters A5 resets (unit 0: none, its XLPORTs are powered down) */
 	bool epc_link;			/* A8 writes EPC_LINK_BMAP_64 (the driver sets its own bits, replay dropped it) */
 };
 extern const struct bcm_hr2_cfg bcm_hr2_u0_cfg, bcm_hr2_u1_cfg;
@@ -255,6 +257,8 @@ int bcm_hr2_l3_defaults(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);
 int bcm_hr2_oam_init(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);
 int bcm_hr2_hg_port_up(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);
 int bcm_hr2_hg2_mode(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);
+/* Stock application config (C1/C2): hashing, L2 age, CPU exceptions, DoS sizes, CoS WDRR weights, egress remark/IFG. */
+int bcm_hr2_app_config(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);
 /* A6 SER range setup alone (SDK soc_generic_ser_init for the HR2 parity TCAM ranges). */
 int bcm_hr2_ser_init(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);
 int bcm_hr2_parity_enable(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg);

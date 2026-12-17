@@ -45,15 +45,15 @@ static int octal_power(struct us48_cmic *u, int g, bool on)
 		       on ? 0 : QGPHY_EXT_PWRDOWN(g) | QGPHY_IDDQ_BIAS(g));
 }
 
-/* SDK _soc_hu2_power_Optimize for a block with XLPORT_ENABLE_REG = 0; us48_tsc_fw.c xlport_up() undoes it. */
+/* SDK _soc_hu2_power_Optimize; down = ENABLE_REG 0 first (cold-init value; survives a warm reload). xlport_up() undoes it. */
 static int xlport_power(struct us48_cmic *u, u32 blk, bool on)
 {
 	u32 v, en = 0;
-	int ret = us48_sbus(u, BCM_SCHAN_READ_REG, blk, XLPORT_ENABLE_REG, &en, 1) ?:
-		  us48_sbus(u, BCM_SCHAN_READ_REG, blk, XLPORT_XGXS0_CTRL, &v, 1);
+	int ret = on ? 0 : us48_sbus(u, BCM_SCHAN_WRITE_REG, blk, XLPORT_ENABLE_REG, &en, 1);
 
-	if (ret || en)
-		return ret ?: -EBUSY;
+	ret = ret ?: us48_sbus(u, BCM_SCHAN_READ_REG, blk, XLPORT_XGXS0_CTRL, &v, 1);
+	if (ret)
+		return ret;
 	v = on ? (v & ~XGXS_IDDQ) | XGXS_TSCCLK_EN : v | XGXS_PWRDWN | XGXS_IDDQ;
 	if (!on)
 		v &= ~XGXS_TSCCLK_EN;
@@ -135,12 +135,9 @@ static bool xe_needed(struct us48_cmic *u)
 	return false;
 }
 
-/* ENABLE_REG back to its cold-init value 0 (driver-internals 16 live values), then the SDK power-down (xlport_power). */
 static void xe_power_down(struct us48_cmic *u)
 {
-	u32 v = 0;
-	int i, ret = us48_sbus(u, BCM_SCHAN_WRITE_REG, BLK_XLPORT, XLPORT_ENABLE_REG, &v, 1) ?:
-		     xlport_power(u, BLK_XLPORT, false);
+	int i, ret = xlport_power(u, BLK_XLPORT, false);
 
 	if (ret) {
 		dev_warn(u->dev, "pwrsave: XLPORT0 power down failed (%d)\n", ret);

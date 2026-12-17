@@ -132,6 +132,18 @@ CONFIG_NF_LOG_SYSLOG=m
 CONFIG_NF_FLOW_TABLE=m
 CONFIG_NF_FLOW_TABLE_INET=m
 CONFIG_NFT_FLOW_OFFLOAD=m
+# netdev ingress chains with `flags offload` -> us48_cmic_fp.c rule engine (#241); fwd = redirect, dup = mirror
+CONFIG_NF_TABLES_NETDEV=y
+CONFIG_NFT_FWD_NETDEV=m
+CONFIG_NFT_DUP_NETDEV=m
+# tc flower -> the same FP engine; trap + priority have no nft offload verb (docs/fp-offload.md)
+CONFIG_NET_SCHED=y
+CONFIG_NET_CLS_ACT=y
+CONFIG_NET_SCH_INGRESS=m
+CONFIG_NET_CLS_FLOWER=m
+CONFIG_NET_ACT_GACT=m
+CONFIG_NET_ACT_MIRRED=m
+CONFIG_NET_ACT_SKBEDIT=m
 # Hardware
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y

@@ -33,7 +33,9 @@
 /* OM limits as Linux (bcmi_tsc_xgxs_firmware_set.c / drv.c), 1 ms poll steps; expiry logs op + limit and aborts */
 #define DL_INIT_MS		200
 #define CRC_CALC_MS		100
-#define PLL_LOCK_MS		200
+#define PLL_LOCK_MS		52	/* per sequencer run: measured lock x 1.25, expiry restarts the run (#235) */
+#define PLL_TRIES		3	/* sequencer runs per PLL lock: first + 2 restarts (#235) */
+#define TSC_SETUP_START_SEQ	BIT(7)
 #define UC_READY_MS		130
 #define UC_MBOX_US		10000	/* Linux first-run bound, not measured */
 #define RX_LOCK_MS		1000	/* RX adaptation: no OM bound; Linux us48_tsc_rx_restart first-run backstop */
@@ -132,6 +134,37 @@ static int poll(struct bcm_cmic_unit *u, u16 reg, u16 mask, unsigned int limit_m
 		tsc_delay(1000);
 	}
 	pr_err("bcm-cmic: tsc %s: reg %04x = %04x after %u ms (limit)\n", what, reg, v, limit_ms);
+	return -ETIMEDOUT;
+}
+
+/* PLL calibration can end without PLLSEQPASS (#235): restart the sequencer (OM order: 0, 1 ms, 1), poll again. */
+static int pll_lock(struct bcm_cmic_unit *u)
+{
+	int try, i;
+	u16 v = 0;
+
+	for (try = 0; try < PLL_TRIES; try++) {
+		if (try) {
+			pr_warn("bcm-cmic: tsc PLL lock: reg %04x = %04x, restarting the sequencer (try %d of %d)\n",
+				TSC_PLLSTAT_REG, v, try + 1, PLL_TRIES);
+			if (rmw(u, 0, TSC_SETUP_REG, TSC_SETUP_START_SEQ, 0))
+				return -EIO;
+			tsc_delay(1000);
+			if (rmw(u, 0, TSC_SETUP_REG, TSC_SETUP_START_SEQ, TSC_SETUP_START_SEQ))
+				return -EIO;
+		}
+		if (tsc_wr(u, TSC_AER, 0))
+			return -EIO;
+		for (i = 0; i < PLL_LOCK_MS; i++) {
+			if (tsc_rd(u, TSC_PLLSTAT_REG, &v))
+				return -EIO;
+			if (v & TSC_PLLSTAT_PASS)
+				return 0;
+			tsc_delay(1000);
+		}
+	}
+	pr_err("bcm-cmic: tsc PLL lock: reg %04x = %04x after %d tries (limit %u ms each)\n", TSC_PLLSTAT_REG, v,
+	       PLL_TRIES, PLL_LOCK_MS);
 	return -ETIMEDOUT;
 }
 
@@ -236,7 +269,7 @@ static int run(struct bcm_cmic_unit *u, const struct tsc_step *st, int n, u8 lan
 			ret = download(u, fw, len);
 			break;
 		case TSC_PLL:
-			ret = poll(u, TSC_PLLSTAT_REG, TSC_PLLSTAT_PASS, PLL_LOCK_MS, "PLL lock");
+			ret = pll_lock(u);
 			break;
 		case TSC_CRC:
 			ret = poll(u, TSC_CRC_REG, 0xffff, CRC_CALC_MS, "ucode CRC") ?:

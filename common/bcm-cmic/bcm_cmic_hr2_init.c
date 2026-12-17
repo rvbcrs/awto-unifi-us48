@@ -295,31 +295,8 @@ int bcm_hr2_u0_cold_init(struct bcm_cmic_unit *u, unsigned int mask, int *ops, i
 			i += 2 + words;
 		}
 	}
-	/*
-	 * Final stock values (live read of the stock-initialised chip, 2026-11-14) where the trace's last write differs:
-	 * the trace has later runtime reconfiguration. Applied last, masked by bit 0x100.
-	 */
-	if (mask & 0x100) {
-		static const struct { u8 blk; u32 addr, w0, w1; u8 n; } fin[] = {
-			{ 11, 0x02000100, 0x00000000, 0, 1 },
-			{ 12, 0x02025a00, 0x00001fed, 0, 1 },
-			{ 10, 0x1e000100, 0x00000013, 0, 1 },
-			{ 10, 0x46003400, 0x0000000f, 0, 1 },
-			{ 10, 0x06000000, 0x2080f042, 0x00004000, 2 },
-			{ 11, 0x04000b00, 0x00004000, 0, 1 },
-			{ 11, 0x04000b02, 0x00004000, 0, 1 },
-			{ 10, 0x02000400, 0x0010012c, 0, 1 },
-		};
-		u32 d[2];
-
-		for (k = 0; k < ARRAY_SIZE(fin); k++) {
-			d[0] = fin[k].w0;
-			d[1] = fin[k].w1;
-			if (bcm_cmic_schan_op(u, 0x0d, fin[k].blk, fin[k].addr, d, fin[k].n, NULL))
-				bad++;
-			n++;
-		}
-	}
+	if (mask & 0x100)	/* stock application config (C1/C2 of the trace), same call on unit 1 */
+		bad += bcm_hr2_app_config(u, &bcm_hr2_u0_cfg);
 	{
 		int xo, xe;
 
@@ -347,14 +324,8 @@ int bcm_hr2_u1_cold_init(struct bcm_cmic_unit *u, unsigned int mask, int *ops, i
 	wr(u, CMIC_RATE_ADJUST, 1 << 16 | 40);
 	wr(u, CMIC_RATE_ADJUST_INT, 1 << 16 | 40);
 	replay(u, &bcm_hr2_u1_cfg, hr2_init1, ARRAY_SIZE(hr2_init1), mask, 0, ~0U, ops, errs);
-	if (mask & 0x100) {
-		/* L2_AGE_TIMER AGE_ENA + 300 s: stock's run-time write after VLAN 1 (bde_stock_init.log u1 83485 ms, #131) */
-		u32 age = 0x0010012c;
-
-		if (bcm_cmic_schan_op(u, 0x0d, 10, 0x02000400, &age, 1, NULL))
-			(*errs)++;
-		(*ops)++;
-	}
+	if (mask & 0x100)
+		*errs += bcm_hr2_app_config(u, &bcm_hr2_u1_cfg);
 	/* DMA to host RAM over PCIe: remap case A (docs/driver-internals.md 14.1): AXI bit 32 for every host address; after the CPS_RESET of the replay */
 	wr(u, 0x31474, 0x144d2450);
 	wr(u, 0x31478, 0x19617595);

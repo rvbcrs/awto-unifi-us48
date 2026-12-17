@@ -168,7 +168,7 @@ Linux bridge -> ASIC mapping for both BCM5334x units; base for the L3/NAT offloa
 | 4032-4039 | VLAN-unaware bridge slots 0-7 | `VID_SLOT_BASE` |
 | 4040 + front (4041-4092) | private VLAN {CPU, port}, every port type (was copper 100 + front, xe front) | `VID_PRIVATE_BASE`; `hwdb_gen.py ports_c` -> `us48_ports.h` `.vid`, `hwdb.py pvid()` |
 | 4093 | spare | |
-| 4094 | stock cold-init replay: VLAN_TAB L3_IIF 4094, HiGig 28/29 (`bcm_cmic_hr2_init_data.h`, trace 58575-58577); untouched | `VID_RSVD_MAX` |
+| 4094 | stock FASTPATH internal VLAN (VLAN_TAB L3_IIF 4094, HiGig 28/29, trace 58575-58577); not written since #233, kept reserved | `VID_RSVD_MAX` |
 
 - Bridge VIDs 4032-4094 are refused (port and host VLANs, extack "internal VLANs"). Constants are compile-time checked in `us48_cmic_sw.c` (`static_assert`).
 - Why identity + a reserved block:

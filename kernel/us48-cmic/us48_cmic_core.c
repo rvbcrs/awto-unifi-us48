@@ -394,6 +394,19 @@ static void schan_unit_set(struct us48_cmic *u, bool on)
 	mutex_unlock(&schan_lock);
 }
 
+/* fn on every probed unit, schan_lock held (unbind waits); stops at the first error. */
+int us48_for_each_unit(int (*fn)(struct us48_cmic *u, void *arg), void *arg)
+{
+	int i, ret = 0;
+
+	mutex_lock(&schan_lock);
+	for (i = 0; i < ARRAY_SIZE(schan_units) && !ret; i++)
+		if (schan_units[i])
+			ret = fn(schan_units[i], arg);
+	mutex_unlock(&schan_lock);
+	return ret;
+}
+
 static void schan_put(const char *fmt, ...)
 {
 	va_list ap;
@@ -1138,10 +1151,8 @@ static void rx_one(struct us48_cmic *u, int i)
 	dma_sync_single_for_cpu(u->dma_dev, u->rx_buf_dma + i * BUF_SZ, rx_sync_len(u, i), DMA_BIDIRECTIONAL);
 	if (rx_dump) {
 		rx_dump--;
-		dev_info(u->dev, "RX dcb%d len %u src %u w15 %08x mh %08x %08x %08x %08x da %pM sa %pM et %04x\n", i, len,
-			 w12 & 0xff, w15, le32_to_cpu(u->rx_dcb[16 * i + 2]), le32_to_cpu(u->rx_dcb[16 * i + 3]),
-			 le32_to_cpu(u->rx_dcb[16 * i + 4]), le32_to_cpu(u->rx_dcb[16 * i + 5]), d, d + 6,
-			 get_unaligned_be16(d + 12));
+		dev_info(u->dev, "RX dcb%d len %u src %u w15 %08x w2-14 %*phN da %pM sa %pM et %04x\n", i, len,
+			 w12 & 0xff, w15, 52, &u->rx_dcb[16 * i + 2], d, d + 6, get_unaligned_be16(d + 12));
 	}
 	if (!p || !p->open) {
 		/* the other unit's flood copy, in over HiGig (DCB src = 28/29; its own copy reached the bridge there) */
@@ -1706,7 +1717,7 @@ static const struct net_device_ops us48_netdev_ops = {
 	.ndo_tx_timeout		= us48_tx_timeout,
 	.ndo_set_mac_address	= us48_set_mac,
 	.ndo_validate_addr	= eth_validate_addr,
-	.ndo_setup_tc		= us48_zc_setup_tc,
+	.ndo_setup_tc		= us48_setup_tc,
 #if IS_ENABLED(CONFIG_NET_SWITCHDEV)
 	.ndo_get_port_parent_id	= us48_sw_parent_id,
 	.ndo_fdb_dump		= us48_sw_fdb_dump,
@@ -1760,6 +1771,7 @@ void us48_remove_common(struct us48_cmic *u)
 
 	WRITE_ONCE(u->removing, true);
 	us48_ser_tcam_stop(u);
+	us48_fp_unit_exit(u);
 	us48_zc_unit_exit(u);
 	us48_ser_unit_exit(u);
 	schan_unit_set(u, false);
@@ -2017,6 +2029,7 @@ int us48_probe_common(struct device *dev, struct device *dma_dev, void __iomem *
 	us48_led_chain_cfg(u);	/* SDK order: _hurricane2_ledup_init before _soc_hu2_power_Optimize */
 	us48_pwr_save(u);
 	us48_storm_unit_init(u);	/* after the ports exist */
+	us48_cpuq_unit_init(u);
 	if (!sbus(u, 0x0b, BLK_IPIPE, EPC_LINK_BMAP_64, link, 2)) {
 		for (i = 0; i < u->nports; i++)
 			link[0] |= BIT(u->port[i]->cfg->lport);

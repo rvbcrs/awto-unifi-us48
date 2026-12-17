@@ -89,7 +89,7 @@
 #define HW_CONST_TOP_SBUS_BLK	16L
 /* const VID_PRIVATE_BASE: private VLAN {CPU, port} of front port f = VID_PRIVATE_BASE + f (fronts 1-52 -> 4041-4092), every port type [C] */
 #define HW_CONST_VID_PRIVATE_BASE	4040L
-/* const VID_RSVD_MAX: last reserved VID: VLAN 4094 is written by the stock cold-init replay (VLAN_TAB L3_IIF 4094, HiGig 28/29) [C] */
+/* const VID_RSVD_MAX: last reserved VID: VLAN 4094 is stock FASTPATH's internal VLAN (VLAN_TAB L3_IIF 4094, HiGig 28/29); the cold init no longer writes it (#233), kept reserved [C] */
 #define HW_CONST_VID_RSVD_MAX	4094L
 /* const VID_RSVD_MIN: first driver-reserved VID: bridge VLANs (PORT_VLAN objects) at or above it are refused with an extack [C] */
 #define HW_CONST_VID_RSVD_MIN	4032L

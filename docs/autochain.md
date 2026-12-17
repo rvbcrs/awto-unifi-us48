@@ -45,6 +45,21 @@ Decision: Dan, 2026-11-15. Replaces the kernel1-head plan. Stock stays intact in
 - **No serial escape at uboot-1 with `bootdelay=0`.** Every recovery other than JTAG goes through a working awto-uboot or a failed `bootm`.
 - awto-uboot has `sf write` access to `0xc0000` (64 KiB, env only) to re-write or restore the env.
 
+## Flashing uboot-2
+
+Standing OK, no ask (Dan 2026-12-13). uboot-1 (`u-boot` partition), kernel1, bootsel, EEPROM: never.
+
+1. `python3 scripts/build_uboot.py` -> `tmp/uboot/us48-uboot-chain.bin` (stages `common/bcm-cmic` into the U-Boot tree; a build failure here means the shared init does not compile for U-Boot).
+2. `python3 scripts/dev.py flash-uboot2` does the rest; stops before any write if a step fails:
+   - refuses an image without an `awto-uboot YYYY.MM` banner, or bigger than the env read window (0xf0000 B, see "Env read size")
+   - relay power-cycle to the running uboot-2, TFTP the new image, `bootm` it from RAM, catch its prompt, check `version` = the image's banner, TFTP again from the new one and compare crc32 (its own network path)
+   - from that RAM copy: `scripts/u2_flash_uboot.py`: TFTP, `sf erase/write` at 0xe0000, read-back crc32 = RAM crc32
+   - relay power-cycle, catch the new uboot-2 prompt: banner = the image's, `ping` the host (runs its own cold chip init), then `boot`
+3. Power-cycle once more (plain autoboot), then compare the console logs: `python3 scripts/boot_log_diff.py --list`, pick the last `autoboot power_on` boot of the old and of the new uboot-2 with the same Linux image, `boot_log_diff.py OLD NEW`. Expected differences only: image size, banner, `ubcrc`; anything else is a finding.
+
+- Recovery if the new uboot-2 is broken after the flash: "Failure → result → recovery" above (prompt reachable: re-run step 2 with a good image; else JTAG / SPI clip).
+- The RAM test runs on a chip the old uboot-2 already initialised; the final power-cycle + `ping` tests the new one's cold chip init.
+
 ## Speed levers (measure each stage on the first auto boot)
 
 - `bootdelay` 3 → 0: −3 s vs stock default.
@@ -75,7 +90,7 @@ Decision: Dan, 2026-11-15. Replaces the kernel1-head plan. Stock stays intact in
 
 - Written from awto-uboot: TFTP (ge1) -> RAM, `sf erase 0xc0000 0x10000`, `sf write`, read-back crc32 `ee76b962` = host image. Live env before the write = backup `mtd1` (crc32 `893a81cd`).
 - awto-uboot `sf` window (patch 0004): kernel0 `0xe0000..0xfe0000` and exactly `0xc0000` + `0x10000` (env). Nothing else.
-- Image in the slot: `tmp/uboot/us48-uboot-chain.bin`, 845048 B incl. header, crc32 `87ab6737`. Env built with `--size 845048 --hz 50000000`; rebuild the env whenever the image size changes.
+- Image in the slot (2026-12-13, main d9ee3a6 + SDK-init U-Boot includes): `tmp/uboot/us48-uboot-chain.bin`, 652408 B incl. header, crc32 `50d0780a`; written with `scripts/u2_flash_uboot.py` after a RAM chain test (`u2_run.py ... bootm @window`). The live env reads 0xf0000 B, so any image up to 983040 B needs no env rewrite.
 - Diff vs backup: `bootcmd`, `bootdelay` only (9 other vars unchanged).
 - Written env image only: `scripts/autochain_env.py` output (this doc); no other env content (Dan 2026-11-15).
 - Recovery from the awto-uboot prompt: `tftpboot 0x01000000 us48-env-restore.bin` (backup `mtd1`, `autochain_env.py --restore`), `sf erase 0xc0000 0x10000`, `sf write 0x01000000 0xc0000 0x10000`.

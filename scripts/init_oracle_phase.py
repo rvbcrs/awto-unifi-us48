@@ -5,7 +5,7 @@ Usage: python3 scripts/init_oracle_phase.py [--unit 0|1] [--full] [A1,A2,A3,A4,A
 - Per phase: builds the hook alone (tools/init_oracle_hooks_entry.c, mock with regdb reset values + PRELOAD below), compares
   the op sequence (kind, block, address, data) and the final value per key with the stock ops of that phase.
 - Default = production config: only what the replay kept (filter of gen_bcm_hr2_init.py: no GPORT1/2, XLPORT, SER, EPC_LINK, late/zero tables).
-  --full = every GPORT/XLPORT block and EPC_LINK on, against all stock ops of the phase (A5: blk 5/6 stay out, XLPORT_MIB_RESET is not in C).
+  --full = every GPORT/XLPORT block and EPC_LINK on, against all stock ops of the phase (unit 0 A5: blk 5/6 stay out, its XLPORT_MIB_RESET is off: cfg mib_blks).
   A11/B2/B3/B5/B6x start from the stock register/memory state before the phase (rst lines) and are only comparable replay-equivalent (the zero-table writes are not in C).
 - --unit 1: stock = unit-1 rows (BCM53346), hook config bcm_hr2_u1_cfg (GPORT0 + XLPORT0), replay filter keeps blk 5. Stock ops of the phase that the hook
   does not issue are the replay residual (listed per phase, must be blk 5/6 only); ours must be a subsequence of the stock ops, values and order equal.
@@ -49,7 +49,7 @@ def run_phase(ops, ph, drop, p, unit, full):
     pre.write_text(PRELOAD[p] + (seed_lines(ops, ph, p) if p in SEEDED else ""))
     defs = (["ORACLE_FULL"] if full else []) + (["ORACLE_UNIT1"] if unit else [])
     seq, st, _info = io.build_ours(["tools/init_oracle_hooks_entry.c", "common/bcm-cmic/bcm_hr2_sdk_init.c"], f"hook_{p}", io.DEFAULT_MASK, str(pre), defs)
-    want = [i for i, o in enumerate(ops) if ph[i] == p and not (not unit and p in ("A5", "B1") and o.blk in (5, 6)) and (full or not drop[i])]
+    want = [i for i, o in enumerate(ops) if ph[i] == p and not (not unit and p == "A5" and o.blk in (5, 6)) and (full or not drop[i])]
     ours_seq = [(("R", "M")[op == 0x09], blk, addr, w) for op, blk, addr, w in seq]
     matched, resid, unmatched, j = [], [], [], 0
     for o in ours_seq:

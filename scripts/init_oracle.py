@@ -10,6 +10,7 @@ Usage: python3 scripts/init_oracle.py stock [--unit 0|1] [--upto PHASE] [--dump 
 - diff: per phase and per register name: identical / differs / only in stock / only in ours. Exit 0 only if nothing is unexplained.
   Explained = line in --allow (default scripts/init_oracle_allow.txt: "<name-or-blkN:0xADDR glob> <reason>") or, with --explain-filter,
   dropped by the replay filter of gen_bcm_hr2_init.py (reimplemented here; also checks ours == the filtered-stock model exactly).
+- Filter: C1/C2 (stock app config) ops are dropped except APP_REGS (written in C by bcm_hr2_app_config).
 - --upto: stock state as of the end of that phase. --phases: only keys whose last stock write is in those phases (ours-only keys stay).
 - Mock reads: preload (scripts/init_oracle_preload.txt + --preload) > last written value > regdb reset value (rst_lo/rst_hi, gen + per-port registers; build_ours writes them as "rst" lines) > 0, DONE bits (ING_HW_RESET_CONTROL_2 / EGR_HW_RESET_CONTROL_1) always set, no read blocks.
 - --unit 1: same against the unit-1 rows of the trace (BCM53346); entry bcm_hr2_u1_cold_init, replay filter of the unit-1 header (XLPORT0 kept,
@@ -204,15 +205,33 @@ def subphases_u1():
     return _SUB_U1
 
 
-def filter_reasons(ops, unit=0):
-    """Per op: why gen_bcm_hr2_init.py drops it, or '' if kept. TOP names from regdb by block, as there. Unit 1 keeps XLPORT0 (blk 5)."""
+APP_PHASES = ("C1", "C2")   # gen_bcm_hr2_init.py default --drop-phases: stock FASTPATH app config, not chip init (#233)
+# Registers of those phases that bcm_hr2_app_config writes in C: their stock writes stay in the model (WRRWEIGHT_COS cos 1-7 by address)
+APP_REGS = {"MISCCONFIG", "L2_AUX_HASH_CONTROL", "SW2_FP_DST_ACTION_CONTROL", "L2_AGE_TIMER", "ING_CONFIG_64", "CPU_CONTROL_1",
+            "DOS_CONTROL", "DOS_CONTROL_2", "EGR_CONFIG", "HASH_CONTROL", "ING_MISC_CONFIG2", "EGR_VLAN_CONTROL_1",
+            "EGR_SHAPING_CONTROL", "XQCOSARBSEL", "WRRWEIGHT_COS"}
+
+
+def app_reg(namer, o):
+    if o.kind == "R" and o.blk == 12 and 0x13300 <= (o.addr & 0xfff00) <= 0x13a00:
+        return True
+    return o.kind == "R" and (namer.name(o.kind, o.blk, o.addr) or "").split("[")[0] in APP_REGS
+
+
+def filter_reasons(ops, unit=0, phases=None):
+    """Per op: why gen_bcm_hr2_init.py drops it, or '' if kept. TOP names from regdb by block, as there. Unit 1 keeps XLPORT0 (blk 5) and the blk 6 MIB reset.
+    phases (per op, from assign_phases): ops of APP_PHASES are dropped too."""
     _mems, regs = ss.load_names()
     memcount = collections.Counter((o.blk, o.addr >> 12) for o in ops if o.kind == "M")
-    namer = Namer() if unit else None
+    namer = Namer() if (unit or phases) else None
     out = []
-    for o in ops:
+    for i, o in enumerate(ops):
         r = ""
-        if o.blk in ((3, 4, 6, 19) if unit else (3, 4, 5, 6, 19)):
+        if phases and phases[i] in APP_PHASES and not app_reg(namer, o):
+            r = "stock app config C1/C2 (not written; driver owns stack/VLAN/QoS, #233)"
+        elif unit and o.blk == 6 and namer.name(o.kind, o.blk, o.addr) == "XLPORT_MIB_RESET":
+            r = ""                                  # HiGig XLPORT1 MIB reset: A5 hook (cfg mib_blks)
+        elif o.blk in ((3, 4, 6, 19) if unit else (3, 4, 5, 6, 19)):
             r = "blk 3/4/5/6/19 (GPORT1/2, XLPORT, SER)"
         elif unit and o.blk == 5 and _counter_op(namer.name(o.kind, o.blk, o.addr), o):
             r = "XLMAC statistics clear (zero after the chip reset)"
@@ -343,7 +362,7 @@ def cmd_ours(a):
 
 
 def cmd_diff(a, ops, phases, namer, ph_ids):
-    reasons = filter_reasons(ops, a.unit)
+    reasons = filter_reasons(ops, a.unit, phases)
     stock = final_state(ops, phases, a.upto)
     ours = cmd_ours(a)
     only_ph = set(a.phases.split(",")) if a.phases else None

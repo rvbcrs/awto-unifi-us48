@@ -9,8 +9,8 @@ conf = "C"
 
 [const.VID_RSVD_MAX]
 value = 4094
-desc = "last reserved VID: VLAN 4094 is written by the stock cold-init replay (VLAN_TAB L3_IIF 4094, HiGig 28/29)"
-src = "common/bcm-cmic/bcm_cmic_hr2_init_data.h (stock trace line 58575-58577)"
+desc = "last reserved VID: VLAN 4094 is stock FASTPATH's internal VLAN (VLAN_TAB L3_IIF 4094, HiGig 28/29); the cold init no longer writes it (#233), kept reserved"
+src = "tmp/schan_stock_init.log (stock trace line 58575-58577)"
 conf = "C"
 
 [const.VID_SLOT_BASE]

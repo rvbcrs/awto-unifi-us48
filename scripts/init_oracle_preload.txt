@@ -10,3 +10,11 @@ rst 16 02078000 197d1096   # TOP_BS_PLL1_CTRL_0: as PLL0
 rst 16 02050000 00182000   # TOP_PVTMON_CTRL_0: stock writes FUNC_MODE_SEL/MEASUREMENT_CALLIBRATION/BG_ADJ only
 rst 16 02031400 50000080   # TOP_MISC_CONTROL_1: stock write 0x5001e080 sets the four SW_OVWR bits only
 rst 5 02021400 000000c0   # XLPORT_XGXS0_CTRL_REG after power-on (PWRDWN, TSCCLK_EN), inferred from the first stock write 0xe0 (A2)
+rst 5 00020300 00000004   # XLPORT_TXFIFO_CTRL lane 0: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 5 00020301 00000004   # XLPORT_TXFIFO_CTRL lane 1: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 5 00020302 00000004   # XLPORT_TXFIFO_CTRL lane 2: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 5 00020303 00000004   # XLPORT_TXFIFO_CTRL lane 3: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 6 00020300 00000004   # XLPORT_TXFIFO_CTRL lane 0: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 6 00020301 00000004   # XLPORT_TXFIFO_CTRL lane 1: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 6 00020302 00000004   # XLPORT_TXFIFO_CTRL lane 2: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)
+rst 6 00020303 00000004   # XLPORT_TXFIFO_CTRL lane 3: DELAY_PKT 1, inferred from the first stock credit-reset write 0x7 (B1)

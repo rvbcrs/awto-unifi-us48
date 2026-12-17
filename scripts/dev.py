@@ -1024,6 +1024,67 @@ def cmd_boot_ram(extra: list[str]) -> int:
         s.close()
 
 
+UBOOT2_IMAGE = REPO / "tmp/uboot/us48-uboot-chain.bin"
+UBOOT2_ENV_READ = 0xF0000	# live uboot-1 env bootcmd `sf read ... 0xe0000 0xf0000` (docs/autochain.md); bigger image = env rewrite first
+
+
+def _uboot2_banner(img: Path) -> str:
+    m = re.search(rb"awto-uboot \d{4}\.\d{2}[^\x00\r\n]*", img.read_bytes())
+    return m.group(0).decode(errors="replace") if m else ""
+
+
+@command("flash uboot-2 (chainloaded awto-uboot, kernel0 head 0xe0000; standing OK, Dan 2026-12-13): RAM chain test "
+         "(bootm + its own TFTP), write + read-back CRC, relay power-cycle, banner check; docs/autochain.md \"Flashing uboot-2\"",
+         args="[--image FILE]", kind="action")
+def cmd_flash_uboot2(extra: list[str]) -> int:
+    img = Path(extra[extra.index("--image") + 1]) if "--image" in extra else UBOOT2_IMAGE
+    want = _uboot2_banner(img)
+    size = img.stat().st_size
+    if not want:
+        log(f"{img}: no 'awto-uboot YYYY.MM' banner string: not a uboot-2 image", "FATAL")
+        return 1
+    if size > UBOOT2_ENV_READ:
+        log(f"{img}: {size} B > env read window 0x{UBOOT2_ENV_READ:x}: rebuild + write the env first (autochain_env.py)", "FATAL")
+        return 1
+    relay = _ipreg.ip("so-th-1-relay")
+    env = {**os.environ, "US48_RELAY": relay}
+    shutil.copy2(img, TFTP_DIR / "u2-test.bin")
+    srv = subprocess.Popen([sys.executable, __file__, "tftp-serve"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        net = ""
+        for ln in srv.stdout:	# tftp-serve prints the uboot-2 setenv line once it listens
+            if "setenv tftpdstp" in ln:
+                net = ln.strip()
+                break
+        r = subprocess.run([sys.executable, str(REPO / "scripts/u2_run.py"), net, "tftpboot 0x01000000 u2-test.bin",
+                            "bootm 0x01000000", "@window", "version", net, "tftpboot 0x02000000 u2-test.bin",
+                            f"crc32 0x02000000 0x{size:x}"], env=env, capture_output=True, text=True)
+    finally:
+        srv.terminate()
+    out = r.stdout
+    crc = f"{zlib_crc32(img):08x}"
+    if want not in out.split("--- 'version'")[-1] or f"==> {crc}" not in out:
+        log(f"RAM chain test FAILED (want banner {want!r}, crc {crc}): flash untouched; tail {out[-600:]!r}", "FATAL")
+        return 1
+    log(f"RAM chain test OK: {want}, own TFTP crc {crc}", "ALERT")
+    if subprocess.run([sys.executable, str(REPO / "scripts/u2_flash_uboot.py"), "--image", str(img)], env=env).returncode:
+        return 1
+    host = re.search(r"serverip (\S+?);", net)
+    r = subprocess.run([sys.executable, str(REPO / "scripts/u2_run.py"), "version", net.split("; setenv tftpdstp")[0],
+                        f"ping {host.group(1) if host else ''}", "boot"], env=env, capture_output=True, text=True)
+    out = r.stdout
+    if want not in out or "is alive" not in out:
+        log(f"cold boot: want banner {want!r} + own chip init + ping; tail {out[-600:]!r} (recovery: docs/autochain.md)", "FATAL")
+        return 1
+    log(f"cold boot: uboot-1 chained {want}; its own chip init + ping OK; `boot` sent (Linux next)", "ALERT")
+    return 0
+
+
+def zlib_crc32(p: Path) -> int:
+    import zlib
+    return zlib.crc32(p.read_bytes())
+
+
 @command("write an image to a kernel0 slot: uboot-2 TFTP -> RAM -> sf erase/write + read-back CRC, then boot it "
          "(--serial: old loady path, off by default)",
          args="[--slot linux] [--image FILE] [--debug] [--no-boot] [--serial [--baud N]]", kind="action")
