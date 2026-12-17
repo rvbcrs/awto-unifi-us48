@@ -1,0 +1,89 @@
+#!/bin/sh
+# mgmt-net: the management address on ge1. Settings (sh fragments, later wins): /etc/us48-net.conf (image),
+# /config/us48-net.conf (this unit, by hand), /config/us48-mgmt.conf (the controller's, written here only):
+#   MGMT_IP=dhcp | ADDR/LEN    MGMT_GW=ADDR (default route, static only)
+#
+#   mgmt-net up                         boot (rc.d/S04us48-net)
+#   mgmt-net try ADDR/LEN [GW] | dhcp   cfg-apply (the controller's netconf.1/route.1/dhcpc.1): checks the target, then
+#       switches over in the background and keeps the new address only when informd hears from the controller within
+#       $WAIT s (default 180: /run/informd.http newer than the switch-over), else goes back to the committed one, as
+#       fw-update commit does for a trial boot. dhcp = this unit's own setting (the controller's file removed).
+#       The committed target does nothing (each boot, each config push). A target that got no answer is kept in
+#       /tmp/mgmt-net.failed and not tried again until the controller sends another one or the unit reboots.
+#       A newer try stops a running one; the committed address is the fallback either way.
+# ponytail: the netconsole target keeps the source address it had (cfg-apply sets it up again when netconsole.* changes).
+# Test: scripts/mgmt_net_test.py.
+E=${E:-/etc} D=${D:-/config} RUN=${RUN:-/run} T=${T:-/tmp}
+MC=$D/us48-mgmt.conf IF=ge1 WAIT=${WAIT:-180}
+
+log() { logger -t mgmt-net "$*"; }
+load() {	# $1: the controller's settings file, "" = none
+	MGMT_IP=dhcp MGMT_GW=
+	for f in $E/us48-net.conf $D/us48-net.conf $1; do [ -r "$f" ] && . "$f"; done
+}
+cur() { ( load "$MC"; echo "$MGMT_IP${MGMT_GW:+ $MGMT_GW}" ); }
+down() {	# whatever is set up now: DHCP client, source rule, addresses (the kernel drops their routes with the last one)
+	[ -r $RUN/udhcpc.$IF.pid ] && kill "$(cat $RUN/udhcpc.$IF.pid)" 2>/dev/null
+	rm -f $RUN/udhcpc.$IF.pid
+	ip rule del lookup 207 2>/dev/null
+	ip -4 addr flush dev $IF
+}
+up() {
+	if [ "$MGMT_IP" = dhcp ]; then
+		# lease handling: /usr/share/udhcpc/default.script; -b: keeps trying in the background until a server answers
+		udhcpc -i $IF -b -S -p $RUN/udhcpc.$IF.pid -x hostname:"$(hostname)" -O 43 > /dev/null &	# 43: the controller
+	else
+		ip addr add $MGMT_IP dev $IF
+		# br0 (S06) may be on the same subnet: replies from the ge1 address leave ge1 (source rule, table 207)
+		ip route add $(ipcalc -n -p $MGMT_IP | sed -n 's/NETWORK=//p')/${MGMT_IP#*/} dev $IF table 207
+		ip rule add from ${MGMT_IP%/*} lookup 207
+		[ -n "$MGMT_GW" ] && ip route add default via $MGMT_GW dev $IF
+	fi
+}
+ip4() { case $1 in *[!0-9.]* | .* | *. | *..* | *.*.*.*.*) return 1 ;; *.*.*.*) return 0 ;; esac; return 1; }
+switch() {	# background: new address, wait for the controller, commit or fall back
+	n=
+	[ "$1" = dhcp ] || { n=$T/mgmt-net.new; printf 'MGMT_IP=%s\nMGMT_GW=%s\n' "$1" "$2" > $n; }
+	down; load "$n"; up
+	touch $T/mgmt-net.t0
+	sleep 1	# an answer stamped in the same second as the switch-over does not count
+	log "$want: waiting up to $WAIT s for the controller"
+	t=0
+	until [ $RUN/informd.http -nt $T/mgmt-net.t0 ]; do
+		if [ $t -ge "$WAIT" ]; then
+			log "$want: no answer from the controller after $t s, back to $(cur)"
+			echo "$want" > $T/mgmt-net.failed
+			down; load "$MC"; up
+			rm -f $RUN/mgmt-net.pid
+			exit 1
+		fi
+		sleep 5
+		t=$((t + 5))
+	done
+	if [ -n "$n" ]; then cp $n $MC.tmp && mv $MC.tmp $MC; else rm -f $MC; fi
+	sync
+	rm -f $T/mgmt-net.failed $RUN/mgmt-net.pid
+	log "$want: the controller answered, kept"
+}
+
+case $1 in
+up) load "$MC"; up ;;
+try)
+	shift
+	ok=
+	case $#:$1 in
+	1:dhcp) ok=1 ;;
+	1:*/* | 2:*/*) l=${1#*/}; case $l in [1-9] | [12][0-9] | 3[0-2]) ip4 "${1%/*}" && { [ $# = 1 ] || ip4 "$2"; } && ok=1 ;; esac ;;
+	esac
+	[ -n "$ok" ] || { echo "mgmt-net: bad target: $*" >&2; exit 2; }	# it goes into a file that is sourced at boot
+	want="$*"
+	[ "$want" = "$(cur)" ] && exit 0
+	if [ "$want" = "$(cat $T/mgmt-net.failed 2>/dev/null)" ]; then
+		echo "mgmt-net: $want: no answer from the controller there before, $(cur) stays (send another to try again)" >&2
+		exit 0
+	fi
+	[ -r $RUN/mgmt-net.pid ] && kill "$(cat $RUN/mgmt-net.pid)" 2>/dev/null
+	switch "$@" < /dev/null > /dev/null 2>&1 &
+	echo $! > $RUN/mgmt-net.pid ;;
+*) echo "usage: mgmt-net up | try ADDR/LEN [GW] | try dhcp" >&2; exit 2 ;;
+esac

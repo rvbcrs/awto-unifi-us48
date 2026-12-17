@@ -2,6 +2,8 @@
 # lldpd on every front port (#198): neighbour visibility only, never a reset trigger (peerwatch rule).
 # tx 1 s / hold 4 from /etc/peerwatch.conf (awto-sfp-core peerwatch/, staged by build_rootfs.py); defaults below if absent.
 # Off switch: /etc/us48-no-lldpd (file exists).
+# -M 4: LLDP-MED as a network connectivity device (UniFi lldpmed, feature bit 0x10); the voice VLAN policies cfg-apply
+# writes to /tmp/lldpd-med.conf are read here (lldpd takes a policy only at start: cfg-apply restarts it through this script).
 
 [ -e /etc/us48-no-lldpd ] && exit 0
 exec 2>/dev/kmsg
@@ -11,8 +13,16 @@ LLDP_HOLD=4
 mkdir -p /run/lldpd
 PAT='ge*,xe*'
 for p in $(cat /config/us48-ports-solo 2>/dev/null); do PAT="$PAT,!$p"; done	# solo (loop-cable) ends stay silent: their LLDP would cross the cable into the bridge
-lldpd -I "$PAT" || { echo "us48-lldpd: start failed rc=$?" > /dev/kmsg; exit 1; }
+lldpd -M 4 -I "$PAT" || { echo "us48-lldpd: start failed rc=$?" > /dev/kmsg; exit 1; }
 # the control socket appears after the fork; lldpcli retries inside its own connect
 lldpcli configure lldp tx-interval "$LLDP_TX_S" || echo "us48-lldpd: tx-interval failed rc=$?" > /dev/kmsg
 lldpcli configure lldp tx-hold "$LLDP_HOLD" || echo "us48-lldpd: tx-hold failed rc=$?" > /dev/kmsg
+# chassis ID = the board MAC, as stock: neighbours and the controller know the device by it (lldpd takes a port MAC;
+# the override is sent as a locally assigned ID with the MAC as its text)
+eval "$(board-id 2>/dev/null)"
+[ -n "$BOARD_MAC" ] && { lldpcli configure system chassisid "$BOARD_MAC" || echo "us48-lldpd: chassis ID failed rc=$?" > /dev/kmsg; }
+[ -r /tmp/lldpd-med.conf ] && { lldpcli -c /tmp/lldpd-med.conf || echo "us48-lldpd: LLDP-MED policies failed rc=$?" > /dev/kmsg; }
+# lldpd starts paused until its own lldpcli child says resume; on the switch that child never does (seen 2026-12-17:
+# 0 frames sent or received until a manual resume), so resume here, after the settings above
+lldpcli resume || echo "us48-lldpd: resume failed rc=$?" > /dev/kmsg
 echo "us48-lldpd: tx ${LLDP_TX_S}s hold $LLDP_HOLD" > /dev/kmsg

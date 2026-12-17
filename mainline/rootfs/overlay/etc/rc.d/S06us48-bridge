@@ -3,7 +3,9 @@
 # Offload: both units in the ASIC; frames between units cross the HiGig stack link (us48_cmic_xe stack=1, docs/switchdev.md "Cross-unit bridges").
 # Off switch: /etc/us48-no-bridge (file exists) leaves every port standalone. SFP 1/2 (xe51/xe52) are not in the bridge (#195).
 # Solo list: /config/us48-ports-solo (port names, whitespace-separated; the lab loop-cable ends): admin up, NOT bridge members (private ASIC VLAN, no loop).
-# STP on (kernel 802.1D): an accidental loop cable blocks a port instead of storming; forward delay 4 s (floor 2 s) = ports forward ~8 s after link.
+# STP on: an accidental loop cable blocks a port instead of storming. /sbin/bridge-stp hands br0 to mstpd (RSTP, as
+# stock; a port without an STP neighbour turns edge and forwards after ~3 s), else the kernel's 802.1D runs it:
+# forward delay 4 s (floor 2 s) = ports forward ~8 s after link.
 
 [ -e /etc/us48-no-bridge ] && exit 0
 exec 2>/dev/kmsg

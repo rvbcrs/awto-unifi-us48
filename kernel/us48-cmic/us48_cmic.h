@@ -133,6 +133,7 @@ struct us48_port {
 	u32 moddef0_line;
 	bool moddef0_low;		/* GPIO_ACTIVE_LOW: raw 0 = present */
 	u16 speed;			/* copper: Mb/s of the last MAC link up (sysfs link_speed) */
+	bool pause_rx, pause_tx;	/* copper: pause to advertise (ethtool -A, UniFi flowctrl); off by default, as stock */
 	/* xe SFP module state (us48_cmic_sfp.c, #147): sysfs sfp_state / sfp_info */
 	spinlock_t sfp_lock;
 	char sfp_state[48];		/* none | ok | unsupported:<reason> | fault:<reason> */
@@ -228,8 +229,9 @@ struct us48_cmic {
 	struct us48_ser *ser;		/* table parity/ECC detection (us48_cmic_ser.c), NULL = off */
 	struct us48_br br[US48_BR_MAX];	/* switchdev bridges on this unit; rtnl */
 	u8 l2_modid;			/* MODULE_ID of own ports in L2X/L2_USER_ENTRY (PORT_TAB.MY_MODID); rtnl */
-	int l2u_bpdu;			/* L2_USER_ENTRY index of the BPDU trap, -1 = none */
-	bool l2u_ours;			/* we wrote it (removed with the last bridge) */
+#define US48_L2U_TRAPS	2
+	int l2u[US48_L2U_TRAPS];	/* L2_USER_ENTRY index of each CPU trap (us48_cmic_sw.c l2u_trap), -1 = none */
+	bool l2u_ours[US48_L2U_TRAPS];	/* we wrote it (removed with the last bridge) */
 	struct delayed_work l2mod;	/* L2_MOD_FIFO drain -> bridge FDB (us48_cmic_sw.c), runs while a bridge exists */
 	struct us48_l2rec *l2shadow;	/* L2X_ENTRIES: entries reported to the bridge; rtnl */
 	u32 *l2buf;			/* one resync chunk of raw L2X entries */

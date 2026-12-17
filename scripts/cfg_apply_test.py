@@ -33,11 +33,18 @@ def main():
     t = pathlib.Path(tempfile.mkdtemp(prefix="cfgapply-"))
     shim, net, pse, log = t / "bin", t / "net", t / "pse", t / "cmd.log"
     shim.mkdir()
-    for tool in ("ip", "ethtool", "bridge"):
+    for tool in ("ip", "ethtool", "bridge", "killall", "hostname", "ping", "snmpd", "mgmt-net", "mstpctl", "lldpd-start"):
         (shim / tool).write_text(f'#!/bin/sh\necho "{tool} $*" >> {log}\n')
         (shim / tool).chmod(0o755)
+    with (shim / "ip").open("a") as f:  # the netconsole lookups: a route through a gateway, its neighbour entry
+        f.write('case "$*" in\n"route get 10.0.0.9") echo "10.0.0.9 via 192.168.1.1 dev ge1 src 192.168.1.20 uid 0" ;;\n'
+                '"neigh show 192.168.1.1 dev ge1") echo "192.168.1.1 dev ge1 lladdr 74:ac:b9:00:00:01 REACHABLE" ;;\nesac\n')
+    ncf = t / "netconsole"
+    ncf.mkdir()
     (shim / "usleep").write_text("#!/bin/sh\n")  # PoE stagger: not needed here, and macOS has no usleep
     (shim / "usleep").chmod(0o755)
+    (shim / "syslogd").write_text(f'#!/bin/sh\necho "syslogd TZ=$TZ $*" >> {log}\n')
+    (shim / "syslogd").chmod(0o755)
     for i in [f"ge{p}" for p in range(1, 25)] + ["xe25", "xe26"]:
         (net / i).mkdir(parents=True)
         if i[2:] != "1" and i[0] == "g":
@@ -52,7 +59,8 @@ def main():
     ak = t / "authorized_keys"
     ak.write_text("ssh-ed25519 AAAAimage image@build\n")
     uf = t / "ssh-users"
-    env = dict(NET=str(net), PSE=str(pse), RESOLV=str(t / "resolv.conf"), AK=str(ak), UF=str(uf), SSH_USERS="true",
+    env = dict(NET=str(net), PSE=str(pse), RESOLV=str(t / "resolv.conf"), TZF=str(t / "TZ"), NCF=str(ncf), RBOFF=str(t / "resetbtn-off"), SNMPCONF=str(t / "snmpd.conf"), AK=str(ak), UF=str(uf), SSH_USERS="true",
+               MEDCONF=str(t / "lldpd-med.conf"), LLDPD_START="lldpd-start", KAF=str(t / "keepalive"), ERRDIS=str(t / "errdisable"),
                PATH=f"{shim}:/usr/bin:/bin")
 
     def run(cfg, *args, old=None):
@@ -75,16 +83,18 @@ def main():
     assert f"write {net}/ge1/ifalias 'Port 1'" in out and f"write {net}/xe25/ifalias 'SFP 1'" in out, out
     assert f"write {pse}/5-0028/port1_enable 1" in out and f"write {pse}/5-002d/port4_enable 1" in out, out
     assert not any("ethtool" in l or l.endswith((" up", " down")) for l in out), out
-    assert len(out) == 26 + 24 + 1, len(out)
+    assert len(out) == 26 + 24 + 1 + 3, len(out)
+    assert out[-3:] == [f"write {t}/TZ CET-1CEST,M3.5.0,M10.5.0/3", "killall syslogd",
+                        "env TZ=CET-1CEST,M3.5.0,M10.5.0/3 syslogd -L -t -O /tmp/messages -s 256"], out[-3:]
     assert "users 'admin:$6$salt$hash:0:0:Administrator:/:/bin/sh'" in out, out
-    for k in ("syslog.remote.ip", "system.timezone"):
-        assert f"not applied: {k}" in err, (k, err)
+    assert "syslog" not in err and "timezone" not in err, err
     assert "unifi" not in err and "vlan" not in err and not (t / "system.cfg.applied").exists(), err
 
     # 2. real first apply through the shims, state recorded, second apply is a no-op
     rc, out, err, cmds = run(base)
     assert rc == 0, err
-    assert not cmds and (pse / "5-002b/port2_enable").read_text().strip() == "1" and (net / "xe26/ifalias").read_text() == "SFP 2\n"
+    assert cmds == ["killall syslogd", "syslogd TZ=CET-1CEST,M3.5.0,M10.5.0/3 -L -t -O /tmp/messages -s 256"], cmds
+    assert (t / "TZ").read_text() == "CET-1CEST,M3.5.0,M10.5.0/3\n" and (pse / "5-002b/port2_enable").read_text().strip() == "1" and (net / "xe26/ifalias").read_text() == "SFP 2\n"
     assert (t / "system.cfg.applied").read_text() == base
     assert uf.read_text() == "admin:$6$salt$hash:0:0:Administrator:/:/bin/sh\n", uf.read_text()
     rc, out, err, cmds = run(base)
@@ -207,6 +217,184 @@ def main():
     assert all(f"user {i}: bad" in err for i in (3, 4, 5)) and "users." not in err, err
     rc, out, err, cmds = run(base_cfg(**{"sshd.auth.passwd": "disabled"}), old=us)
     assert rc == 0 and uf.read_text() == "", uf.read_text()
+    # 13. timezone, remote syslog, level and hostname: /etc/TZ, syslogd restarted (own time stamps, -R, -l), hostname;
+    #     the controller's own syslog (encrypt=enabled) goes out in plain text: it sends that only when the site allows it
+    lg = base_cfg(**{"syslog.status": "enabled", "syslog.level": "7", "syslog.remote.encrypt": "enabled", "syslog.remote.key": "k",
+                     "syslog.remote.ip": "10.0.0.9", "syslog.remote.port": "5514", "syslog.remote.status": "enabled",
+                     "locale.timezone": "CET-1CEST,M3.5.0,M10.5.0/3", "resolv.host.1.name": "lab-sw-1"})
+    rc, out, err, cmds = run(lg, "-n", old=base)
+    assert out == [f"write {t}/TZ CET-1CEST,M3.5.0,M10.5.0/3", "killall syslogd",
+                   "env TZ=CET-1CEST,M3.5.0,M10.5.0/3 syslogd -L -t -O /tmp/messages -s 256 -R 10.0.0.9:5514 -l 7", "hostname lab-sw-1"], out
+    assert rc == 0 and not err, err
+    rc, out, err, cmds = run(base_cfg(**{"system.timezone": None, "syslog.level": "7"}), "-n", old=lg)  # all gone again
+    assert out == ["rm -f " + str(t / "TZ"), "killall syslogd", "env TZ=UTC0 syslogd -L -t -O /tmp/messages -s 256 -l 7"], out
+    bad = base_cfg(**{"system.timezone": "$(reboot)", "syslog.level": "9;x", "syslog.remote.status": "enabled",
+                      "syslog.remote.ip": "-f/etc/passwd", "syslog.remote.port": "1;x", "resolv.host.1.name": "a b;reboot"})
+    rc, out, err, cmds = run(bad, "-n", old=base)
+    assert out == ["rm -f " + str(t / "TZ"), "killall syslogd", "env TZ=UTC0 syslogd -L -t -O /tmp/messages -s 256"], out
+    assert "bad timezone" in err and "bad syslog server" in err and "bad hostname" in err and rc == 1, (rc, err)
+    # 14. netconsole (kernel log over UDP) as a configfs target from the management port, to the next hop's MAC
+    nc = base_cfg(**{"netconsole.host": "10.0.0.9", "netconsole.port": "5514", "netconsole.status": "enabled"})
+    d = ncf / "unifi"
+    rc, out, err, cmds = run(nc, "-n", old=base)
+    assert out == [f"mkdir {d}", f"write {d}/dev_name ge1", f"write {d}/remote_ip 10.0.0.9", f"write {d}/remote_port 5514",
+                   f"write {d}/remote_mac 74:ac:b9:00:00:01", f"write {d}/enabled 1"] and not err, (out, err)
+    rc, out, err, cmds = run(nc, old=base)
+    assert rc == 0 and "ping -c 1 -W 1 192.168.1.1" in cmds, (rc, err, cmds)
+    assert {f.name: f.read_text() for f in d.iterdir()} == {"dev_name": "ge1\n", "remote_ip": "10.0.0.9\n", "remote_port": "5514\n",
+                                                           "remote_mac": "74:ac:b9:00:00:01\n", "enabled": "1\n"}
+    rc, out, err, cmds = run(base, "-n", old=nc)  # off again: disabled, then removed
+    assert out == [f"write {d}/enabled 0", f"rmdir {d}"], out
+    rc, out, err, cmds = run(base_cfg(**{"netconsole.host": "1.2.3.4;reboot", "netconsole.port": "5514",
+                                         "netconsole.status": "enabled"}), "-n", old=nc)
+    assert out == [f"write {d}/enabled 0", f"rmdir {d}"] and "bad netconsole target" in err and rc == 1, (out, err)
+    # 15. system.resetbtn=disabled (sent only when off): the flag resetbtn reads; gone again when the key goes
+    rb = base_cfg(**{"system.resetbtn": "disabled"})
+    rc, out, err, cmds = run(rb, old=base)
+    assert rc == 0 and (t / "resetbtn-off").read_text() == "disabled\n" and not err, err
+    rc, out, err, cmds = run(base, "-n", old=rb)
+    assert out == [f"rm -f {t}/resetbtn-off"], out
+    # 16. SNMP v1/v2c (switch.snmp.*, as UniFi Network sends it for switches): snmpd.conf, snmpd restarted; off: stopped
+    sn = base_cfg(**{"switch.snmp.status": "enabled", "switch.snmp.version": "1_2c", "switch.snmp.location": "lab rack 2",
+                     "switch.snmp.contact": "", "switch.snmp.community.public.name": "ro-42"})
+    rc, out, err, cmds = run(sn, old=base)
+    assert rc == 0 and not err and cmds == ["killall snmpd", f"snmpd -C -c {t}/snmpd.conf -Ls d -p /run/snmpd.pid"], (err, cmds)
+    assert (t / "snmpd.conf").read_text() == ("agentAddress udp:161\nrocommunity ro-42\nsysServices 2\n"
+                                             "sysLocation lab rack 2\n"), (t / "snmpd.conf").read_text()
+    rc, out, err, cmds = run(base, "-n", old=sn)
+    assert out == ["killall snmpd", f"rm -f {t}/snmpd.conf"], out
+    bad = base_cfg(**{"switch.snmp.status": "enabled", "switch.snmp.community.public.name": "x\" rwcommunity y",
+                      "switch.snmp.location": "a\\b"})
+    rc, out, err, cmds = run(bad, "-n", old=base)
+    assert out == ["killall snmpd", f"rm -f {t}/snmpd.conf"] and "bad SNMP community" in err and rc == 1, (out, err)
+    # 17. management address as UniFi Network sends it (netconf.1, route.1 = default route, resolv.*): mgmt-net try
+    #     (it switches over in the background and keeps the address only when the controller answers); DNS servers and
+    #     search domain at once. The first apply after boot always offers it (mgmt-net knows what is committed).
+    dh = base_cfg(**{"netconf.status": "enabled", "netconf.1.status": "enabled", "netconf.1.devname": "eth0",
+                     "netconf.1.ip": "0.0.0.0", "netconf.1.autoip.status": "disabled", "netconf.1.promisc": "enabled",
+                     "netconf.1.up": "enabled", "dhcpc.status": "enabled", "dhcpc.1.status": "enabled",
+                     "dhcpc.1.devname": "eth0", "route.status": "enabled"})
+    st = dh.replace("netconf.1.ip=0.0.0.0\n", "netconf.1.ip=192.168.1.30\nnetconf.1.netmask=255.255.255.0\n")
+    st = st.replace("dhcpc.1.status=enabled\ndhcpc.1.devname=eth0\n", "").replace("resolv.nameserver.1.status=disabled\n", "")
+    st += ("route.1.status=enabled\nroute.1.devname=eth0\nroute.1.ip=0.0.0.0\nroute.1.gateway=192.168.1.1\n"
+           "resolv.nameserver.1.ip=1.1.1.1\nresolv.search=lab.lan\n")
+    rc, out, err, cmds = run(st, "-n", old="")
+    assert out[-1] == "mgmt-net try 192.168.1.30/24 192.168.1.1", out
+    assert not any(w in err for w in ("netconf", "route", "dhcpc", "resolv")), err
+    rc, out, err, cmds = run(st, old=dh)
+    assert rc == 0 and not err and cmds == ["mgmt-net try 192.168.1.30/24 192.168.1.1"], (err, cmds)
+    assert (t / "resolv.conf").read_text() == "nameserver 1.1.1.1\nsearch lab.lan\n", (t / "resolv.conf").read_text()
+    rc, out, err, cmds = run(st, "-n", old=st)
+    assert not any(l.startswith("mgmt-net") for l in out), out
+    rc, out, err, cmds = run(dh, "-n", old=st)
+    assert out == ["mgmt-net try dhcp"] and not err, (out, err)
+    rc, out, err, cmds = run(dh, "-n", old="")
+    assert out[-1] == "mgmt-net try dhcp", out
+    # no addressing keys at all: no opinion; a management VLAN other than 1 is not applied (ge1 is a port of its own)
+    rc, out, err, cmds = run(base, "-n", old="")
+    assert not any(l.startswith("mgmt-net") for l in out), out
+    rc, out, err, cmds = run(base_cfg(**{"switch.managementvlan": "10"}), "-n", old=base)
+    assert "not applied: switch.managementvlan" in err, err
+    # 18. storm control (feature bit 0x8): rate = packets/s at 64 bytes (512 bit) each, level = percent of the port's line
+    #     rate (the driver knows it); ucast -> unknown unicast (DLF), mcast -> unknown multicast, bcast -> broadcast.
+    #     0 = the meter floor (1 kbit/s asked, 64 kbit/s programmed), absent class = not metered.
+    sc = base_cfg(**{"switch.port.5.stormctrl.status": "enabled", "switch.port.5.stormctrl.type": "rate",
+                     "switch.port.5.stormctrl.bcast": "1000", "switch.port.5.stormctrl.mcast": "0",
+                     "switch.port.6.stormctrl.status": "enabled", "switch.port.6.stormctrl.type": "level",
+                     "switch.port.6.stormctrl.ucast": "10", "switch.port.25.stormctrl.status": "enabled",
+                     "switch.port.25.stormctrl.type": "level", "switch.port.25.stormctrl.bcast": "1"})
+    rc, out, err, cmds = run(sc, "-n", old=base)
+    assert out == [f"write {net}/ge5/storm_ctl '512 1 0'", f"write {net}/ge6/storm_ctl '0 0 10%'",
+                   f"write {net}/xe25/storm_ctl '1% 0 0'"] and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=sc)
+    assert out == [f"write {net}/ge5/storm_ctl off", f"write {net}/ge6/storm_ctl off", f"write {net}/xe25/storm_ctl off"], out
+    bad = base_cfg(**{"switch.port.5.stormctrl.status": "enabled", "switch.port.5.stormctrl.type": "rate",
+                      "switch.port.5.stormctrl.bcast": "1;reboot", "switch.port.5.stormctrl.ucast": "14880001",
+                      "switch.port.6.stormctrl.status": "enabled", "switch.port.6.stormctrl.type": "level",
+                      "switch.port.6.stormctrl.mcast": "101"})
+    rc, out, err, cmds = run(bad, "-n", old=base)
+    assert out == [f"write {net}/ge5/storm_ctl '0 0 0'", f"write {net}/ge6/storm_ctl '0 0 0'"], out
+    assert err.count("bad storm control") == 3 and rc == 1, (rc, err)
+    # 19. port security (bit 0x200): the listed MACs as static bridge FDB entries, then a learn limit of 0 that drops
+    #     every other source; off: limit gone first, then the entries. Port 1 (ge1) is no bridge port.
+    ps = base_cfg(**{"switch.port.7.port-security": "enabled", "switch.port.7.port-security.mac.1": "AA:BB:CC:00:00:01",
+                     "switch.port.7.port-security.mac.2": "aa:bb:cc:00:00:02", "switch.port.8.port-security": "disabled",
+                     "switch.port.1.port-security": "enabled", "switch.port.9.port-security": "enabled",
+                     "switch.port.9.port-security.mac.1": "zz;reboot"})
+    rc, out, err, cmds = run(ps, "-n", old=base)
+    assert out == ["bridge fdb add aa:bb:cc:00:00:01 dev ge7 master static", "bridge fdb add aa:bb:cc:00:00:02 dev ge7 master static",
+                   f"write {net}/ge7/learn_limit '0 drop'", f"write {net}/ge9/learn_limit '0 drop'"], out
+    assert "port 1: ge1 is not in a bridge, port security not applied" in err and "port 9: bad port-security MAC zz;reboot" in err, err
+    ps2 = ps.replace("mac.2=aa:bb:cc:00:00:02", "mac.2=aa:bb:cc:00:00:03")
+    rc, out, err, cmds = run(ps2, "-n", old=ps)
+    assert out == ["bridge fdb del aa:bb:cc:00:00:02 dev ge7 master", "bridge fdb add aa:bb:cc:00:00:03 dev ge7 master static"], out
+    rc, out, err, cmds = run(base, "-n", old=ps2)
+    assert out == [f"write {net}/ge7/learn_limit off", "bridge fdb del aa:bb:cc:00:00:01 dev ge7 master",
+                   "bridge fdb del aa:bb:cc:00:00:03 dev ge7 master", f"write {net}/ge9/learn_limit off"], out
+    # 20. STP (bit 0x40): the stock default (rstp, 32768, every port on) is the boot state; mstpd takes the rest
+    stp = base_cfg(**{"switch.stp.status": "enabled", "switch.stp.version": "rstp", "switch.stp.priority": "32768",
+                      **{f"switch.port.{p}.stp.port_mode": "enabled" for p in range(1, 27)}})
+    rc, out, err, cmds = run(stp, "-n", old=base)
+    assert out == [] and not err, (out, err)
+    stp2 = stp.replace("version=rstp", "version=stp").replace("priority=32768", "priority=4096").replace(
+        "switch.port.4.stp.port_mode=enabled", "switch.port.4.stp.port_mode=disabled")
+    rc, out, err, cmds = run(stp2, "-n", old=stp)
+    assert out == [f"write {net}/br0/bridge/stp_state 1", "mstpctl setforcevers br0 stp", "mstpctl settreeprio br0 0 1",
+                   "mstpctl setportbpdufilter br0 ge4 yes", "mstpctl setportadminedge br0 ge4 yes"] and not err, (out, err)
+    off = stp2.replace("switch.stp.status=enabled", "switch.stp.status=disabled")
+    rc, out, err, cmds = run(off, "-n", old=stp2)
+    assert out == [f"write {net}/br0/bridge/stp_state 0"], out
+    rc, out, err, cmds = run(stp2, "-n", old=off)  # on again: mstpd starts from its defaults, the port setting goes again
+    assert out == [f"write {net}/br0/bridge/stp_state 1", "mstpctl setforcevers br0 stp", "mstpctl settreeprio br0 0 1",
+                   "mstpctl setportbpdufilter br0 ge4 yes", "mstpctl setportadminedge br0 ge4 yes"], out
+    rc, out, err, cmds = run(stp, "-n", old=stp2)
+    assert out == [f"write {net}/br0/bridge/stp_state 1", "mstpctl setforcevers br0 rstp", "mstpctl settreeprio br0 0 8",
+                   "mstpctl setportbpdufilter br0 ge4 no", "mstpctl setportadminedge br0 ge4 no"], out
+    rc, out, err, cmds = run(stp.replace("priority=32768", "priority=1234;x"), "-n", old=stp)
+    assert out == [] and "bad STP priority" in err and rc == 1, (out, err)
+    # 21. LLDP-MED (bit 0x10): lldpd runs with -M 4; a voice VLAN (switch.vlan.<i>.port.<N>.voice) becomes a network
+    #     policy, applied by restarting lldpd with the policy file. LLDP-MED off on one port and the topology change
+    #     notification (an SNMP trap) are not offered: reported, not applied.
+    vo = base_cfg(**vl, **{"switch.vlan.2.port.5.voice": "enabled", "switch.port.5.lldpmed.opmode": "enabled",
+                           "switch.port.5.lldpmed.topology_notify": "disabled", "switch.port.6.lldpmed.opmode": "disabled",
+                           "switch.port.7.lldpmed.opmode": "enabled", "switch.port.7.lldpmed.topology_notify": "enabled"})
+    rc, out, err, cmds = run(vo, "-n", old=vlans)
+    assert out == [f"write {t}/lldpd-med.conf 'configure ports ge5 med policy application voice tagged vlan 10 priority voice dscp 46'",
+                   "killall lldpd", "lldpd-start"], out
+    assert "not applied: port 6: switch.port.N.lldpmed.opmode=disabled" in err, err
+    assert "not applied: port 7: switch.port.N.lldpmed.topology_notify=enabled" in err and "voice" not in err, err
+    rc, out, err, cmds = run(vlans, "-n", old=vo)
+    assert out == [f"rm -f {t}/lldpd-med.conf", "killall lldpd", "lldpd-start"], out
+    # 22. flow control (sent when the device has it on): pause negotiated with the link partner, else off
+    fc = base_cfg(**{"switch.port.5.flowctrl": "enabled"})
+    rc, out, err, cmds = run(fc, "-n", old=base)
+    assert out == ["ethtool -A ge5 autoneg on rx on tx on"] and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=fc)
+    assert out == ["ethtool -A ge5 autoneg on rx off tx off"], out
+    # the SFP+ ports have no pause control in the driver: reported, nothing run (off stays quiet)
+    fx = base_cfg(**{"switch.port.25.flowctrl": "enabled"})
+    rc, out, err, cmds = run(fx, "-n", old=base)
+    assert out == [] and "not applied: port 25: flow control on an SFP+ port" in err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=fx)
+    assert out == [] and not err, (out, err)
+    # 23. jumbo frames: switch.mtu is the largest frame; the bridged ports get it as their MTU (frame - 22 for
+    #     header, tag and FCS); br0 stays at 1500 (the CPU path takes 2 KB frames); ge1 (management) keeps 1500
+    jb = base_cfg(**{"switch.jumboframes": "enabled", "switch.mtu": "9216"})
+    rc, out, err, cmds = run(jb, "-n", old=base)
+    assert out == [f"ip link set ge{p} mtu 9194" for p in range(2, 25)] + ["ip link set br0 mtu 1500"] and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=jb)
+    assert out == [f"ip link set ge{p} mtu 1500" for p in range(2, 25)] + ["ip link set br0 mtu 1500"], out
+    rc, out, err, cmds = run(base_cfg(**{"switch.jumboframes": "enabled", "switch.mtu": "99999"}), "-n", old=base)
+    assert out == [] and "bad MTU 99999" in err and rc == 1, (out, err)
+    # 24. loop protection (keepalive, bit 0x100000): the port list loopd reads; admin up again clears an error-disable
+    ka = base_cfg(**{"switch.port.3.keepalive": "enabled", "switch.port.4.keepalive": "disabled", "switch.port.5.keepalive": "enabled"})
+    rc, out, err, cmds = run(ka, "-n", old=base)
+    assert out == [f"write {t}/keepalive '3 5'"] and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=ka)
+    assert out == [f"write {t}/keepalive ''"], out
+    dn = base_cfg(**{"switch.port.10.status": "disabled"})
+    rc, out, err, cmds = run(base, "-n", old=dn)
+    assert out == ["ip link set ge10 up", f"rm -f {t}/errdisable/10"], out
     print(f"cfg_apply_test: ok ({'busybox:1.37' if BUSYBOX else 'host sh'})")
 
 

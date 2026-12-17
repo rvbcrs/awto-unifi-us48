@@ -1,0 +1,3 @@
+#!/bin/sh
+# Reset button (usr/sbin/resetbtn): held 5 s restores the defaults and reboots; a board without the button: it exits.
+setsid resetbtn < /dev/null > /dev/null 2>&1 &

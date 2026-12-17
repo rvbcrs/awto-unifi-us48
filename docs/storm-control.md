@@ -24,7 +24,7 @@ Stock programs the meters at init and sets thresholds per interface from its con
 
 - Module param `us48_cmic.storm_ctl` (read at probe, 0444): percent of the port's rated line rate allowed per class. `0` = off, the default (stock never enables a class).
 - Per port netdev sysfs (`/sys/class/net/<if>/`):
-  - `storm_ctl` (rw): `"<bc> <umc> <dlf>"` kbit/s, `0` = class off; write `off` to clear all. Read returns the programmed limits.
+  - `storm_ctl` (rw): `"<bc> <umc> <dlf>"` kbit/s, `0` = class off; write `off` to clear all. Read returns the programmed limits. A class may also be written as `<n>%` of the port's rated line rate (at least 1 kbit/s): cfg-apply writes the UniFi storm control level that way.
   - `storm_meters` (ro): per class on/off, limit, `REFRESHCOUNT`, `BUCKETSIZE`, live `BUCKETCOUNT` (a bucket held near 0 = the meter is limiting now).
 - Why sysfs + param, not tc/devlink:
   - tc flower cannot express unknown unicast (a lookup result, not a header field); only broadcast/multicast DA matches map to meters.

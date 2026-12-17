@@ -1,3 +1,4 @@
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 export PS1='root@us48:\w# '
+[ -r /etc/TZ ] && export TZ="$(cat /etc/TZ)"	# the controller's timezone (cfg-apply); musl reads only $TZ

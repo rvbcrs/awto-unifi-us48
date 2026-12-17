@@ -143,7 +143,7 @@ void us48_storm_unit_init(struct us48_cmic *u)
 	dev_info(u->dev, "storm control: %u%% of line rate (BC, unknown MC, DLF), 0 = off\n", storm_ctl);
 }
 
-/* "<bc> <umc> <dlf>" kbit/s, 0 = class off */
+/* "<bc> <umc> <dlf>" kbit/s, 0 = class off (store also takes "<n>%" per class) */
 static ssize_t storm_ctl_show(struct device *d, struct device_attribute *attr, char *buf)
 {
 	struct us48_port *p = netdev_priv(to_net_dev(d));
@@ -155,14 +155,44 @@ static ssize_t storm_ctl_show(struct device *d, struct device_attribute *attr, c
 	return sysfs_emit(buf, "%u %u %u\n", k[ST_BC], k[ST_UMC], k[ST_DLF]);
 }
 
+/*
+ * One class: kbit/s, or "<n>%" of the port's line rate (UniFi stormctrl level; ponytail: the port's top speed, not the
+ * link's: a 100M link gets 10x the share, reprogram on link change when that matters), at least 1 kbit/s.
+ */
+static int storm_tok(const struct us48_port *p, char *t, u32 *k)
+{
+	size_t n = strlen(t);
+	bool pct = n && t[n - 1] == '%';
+	int ret;
+
+	if (pct)
+		t[n - 1] = 0;
+	ret = kstrtou32(t, 10, k);
+	if (ret || !pct)
+		return ret;
+	if (*k > 100)
+		return -EINVAL;
+	if (*k)
+		*k = max_t(u32, 1, div_u64((u64)storm_line_kbps(p) * *k, 100));
+	return 0;
+}
+
 static ssize_t storm_ctl_store(struct device *d, struct device_attribute *attr, const char *buf, size_t len)
 {
 	struct us48_port *p = netdev_priv(to_net_dev(d));
+	char t[ST_N][12];
 	u32 k[ST_N] = { };
-	int ret;
+	int i, ret;
 
-	if (!sysfs_streq(buf, "off") && sscanf(buf, "%u %u %u", &k[ST_BC], &k[ST_UMC], &k[ST_DLF]) != ST_N)
-		return -EINVAL;
+	if (!sysfs_streq(buf, "off")) {
+		if (sscanf(buf, "%11s %11s %11s", t[0], t[1], t[2]) != ST_N)
+			return -EINVAL;
+		for (i = 0; i < ST_N; i++) {
+			ret = storm_tok(p, t[i], &k[i]);
+			if (ret)
+				return ret;
+		}
+	}
 	mutex_lock(&storm_lock);
 	ret = storm_port_set(p, k);
 	mutex_unlock(&storm_lock);

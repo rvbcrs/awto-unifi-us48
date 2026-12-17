@@ -82,6 +82,7 @@ struct fld {
 /* CML_FLAGS 8 = hardware learn + forward (SDK bcm/esw/trx/port.c _bcm_trx_port_cml_flags2hw; #57 learn run) */
 #define CML_LEARN		8
 #define BPDU_MAC		0x0180c2000000ULL
+#define LOOP_MAC		0x0900090913a6ULL	/* tools/loopd.c DST */
 
 /* Static/local FDB entry of a bridge; in L2X only in its mode (vid 0 = VLAN-unaware, else VLAN-aware), fdb_live(). */
 struct us48_fdb {
@@ -595,30 +596,43 @@ static void l2u_dm_to_xy(u32 *e)
 	}
 }
 
-/* BPDU trap entry, X/Y encoded: SDK l2cache.c bcm_esw_l2_cache_init (01:80:c2:00:00:00/48, CPU | BPDU, CMIC port). */
-static void l2u_bpdu_entry(struct us48_cmic *u, u32 *e)
+/*
+ * CPU traps in L2_USER_ENTRY while a bridge exists, X/Y encoded as SDK l2cache.c bcm_esw_l2_cache_init (CPU, CMIC port).
+ * 0: the 802.1D link-local block 01:80:c2:00:00:0X (/44; SDK and before 2026-12-17: the STP address only): STP, LACP,
+ *    802.1X, LLDP are for the bridge itself, never forwarded, and pass a blocking port (BPDU) as STP must (LLDP on a
+ *    bridged port reached no CPU before). Required: without it no offload.
+ * 1: loopd's keepalive (UniFi loop protection; the FASTPATH loop-protect address): unknown multicast reaches neither the
+ *    CPU nor another bridge port here. Without the BPDU flag the entry delivered nothing either (2026-12-17, 48-1), so
+ *    it passes a blocking port as well: loopd itself ignores frames on ports STP does not forward.
+ */
+static const struct { u64 mac, mask; bool bpdu; const char *name; } l2u_trap[US48_L2U_TRAPS] = {
+	{ BPDU_MAC, GENMASK_ULL(47, 4), true, "link-local/BPDU" },
+	{ LOOP_MAC, GENMASK_ULL(47, 0), true, "loop keepalive" },
+};
+
+static void l2u_trap_entry(struct us48_cmic *u, int t, u32 *e)
 {
 	memset(e, 0, L2U_WORDS * sizeof(u32));
 	ent_put(e, L2U_VALID, 1);
-	ent_put(e, L2U_MAC, BPDU_MAC);
-	ent_put(e, L2U_MASK_MAC, GENMASK_ULL(47, 0));
+	ent_put(e, L2U_MAC, l2u_trap[t].mac);
+	ent_put(e, L2U_MASK_MAC, l2u_trap[t].mask);
 	ent_put(e, L2U_MASK_KEY_TYPE, 1);
 	l2u_dm_to_xy(e);
 	ent_put(e, L2U_CPU, 1);
 	ent_put(e, L2U_PORT_NUM, 0);
 	ent_put(e, L2U_MODULE_ID, u->l2_modid);
-	ent_put(e, L2U_BPDU, 1);
+	ent_put(e, L2U_BPDU, l2u_trap[t].bpdu);
 }
 
-/* BPDU marks the frame as a BPDU, which the blocking STG state still passes to the CPU. Reused if already present. */
-static int l2u_bpdu_get(struct us48_cmic *u)
+/* One trap, reused if already present. */
+static int l2u_trap_get(struct us48_cmic *u, int t)
 {
 	u32 e[L2U_WORDS], want[L2U_WORDS];
 	int i, ret, free_idx = -1;
 
-	if (u->l2u_bpdu >= 0)
+	if (u->l2u[t] >= 0)
 		return 0;
-	l2u_bpdu_entry(u, want);
+	l2u_trap_entry(u, t, want);
 	for (i = 0; i < L2U_ENTRIES; i++) {
 		ret = mrd(u, BLK_IPIPE, L2_USER_ENTRY(i), e, L2U_WORDS);
 		if (ret)
@@ -629,35 +643,48 @@ static int l2u_bpdu_get(struct us48_cmic *u)
 			continue;
 		}
 		if (!memcmp(e, want, sizeof(e))) {
-			u->l2u_bpdu = i;
-			u->l2u_ours = false;
-			dev_info(u->dev, "switchdev: BPDU trap present at L2_USER_ENTRY[%d]\n", i);
+			u->l2u[t] = i;
+			u->l2u_ours[t] = false;
+			dev_info(u->dev, "switchdev: %s trap present at L2_USER_ENTRY[%d]\n", l2u_trap[t].name, i);
 			return 0;
 		}
 	}
 	if (free_idx < 0) {
-		dev_err(u->dev, "switchdev: no free L2_USER_ENTRY for the BPDU trap\n");
+		dev_err(u->dev, "switchdev: no free L2_USER_ENTRY for the %s trap\n", l2u_trap[t].name);
 		return -ENOSPC;
 	}
 	ret = mwr(u, BLK_IPIPE, L2_USER_ENTRY(free_idx), want, L2U_WORDS);
-	dev_info(u->dev, "switchdev: BPDU trap -> L2_USER_ENTRY[%d]%s\n", free_idx, ret ? ": WRITE FAILED" : "");
+	dev_info(u->dev, "switchdev: %s trap -> L2_USER_ENTRY[%d]%s\n", l2u_trap[t].name, free_idx, ret ? ": WRITE FAILED" : "");
 	if (!ret) {
-		u->l2u_bpdu = free_idx;
-		u->l2u_ours = true;
+		u->l2u[t] = free_idx;
+		u->l2u_ours[t] = true;
 	}
 	return ret;
 }
 
-static void l2u_bpdu_put(struct us48_cmic *u)
+/* The BPDU trap is required for the offload; the keepalive trap only for loop protection (logged). */
+static int l2u_traps_get(struct us48_cmic *u)
+{
+	int ret = l2u_trap_get(u, 0);
+
+	if (!ret && l2u_trap_get(u, 1))
+		dev_warn(u->dev, "switchdev: no loop keepalive trap: loop protection sees no loop\n");
+	return ret;
+}
+
+static void l2u_traps_put(struct us48_cmic *u)
 {
 	u32 z[L2U_WORDS] = { };
+	int t;
 
-	if (u->l2u_bpdu >= 0 && u->l2u_ours) {
-		mwr(u, BLK_IPIPE, L2_USER_ENTRY(u->l2u_bpdu), z, L2U_WORDS);
-		dev_info(u->dev, "switchdev: BPDU trap L2_USER_ENTRY[%d] removed\n", u->l2u_bpdu);
+	for (t = 0; t < US48_L2U_TRAPS; t++) {
+		if (u->l2u[t] >= 0 && u->l2u_ours[t]) {
+			mwr(u, BLK_IPIPE, L2_USER_ENTRY(u->l2u[t]), z, L2U_WORDS);
+			dev_info(u->dev, "switchdev: %s trap L2_USER_ENTRY[%d] removed\n", l2u_trap[t].name, u->l2u[t]);
+		}
+		u->l2u[t] = -1;
+		u->l2u_ours[t] = false;
 	}
-	u->l2u_bpdu = -1;
-	u->l2u_ours = false;
 }
 
 /* L2_AGE_TIMER {AGE_ENA 20, AGE_VAL 0:20 s}: SDK soc/esw/firebolt.c soc_firebolt_age_timer_set; stock 0x0010012c = 300 s. */
@@ -1390,7 +1417,7 @@ static void br_release(struct us48_cmic *u, struct us48_br *b)
 	b->aware = false;
 	b->hg = false;
 	if (!br_any(u)) {
-		l2u_bpdu_put(u);
+		l2u_traps_put(u);
 		l2mod_stop(u);
 	}
 }
@@ -1420,7 +1447,7 @@ static struct us48_br *br_get(struct us48_cmic *u, struct net_device *br)
 			 US48_BR_MAX);
 		return NULL;
 	}
-	if (l2u_bpdu_get(u)) {
+	if (l2u_traps_get(u)) {
 		dev_warn(u->dev, "switchdev: %s: no BPDU trap: CPU-path bridge\n", netdev_name(br));
 		return NULL;
 	}
@@ -1431,7 +1458,7 @@ static struct us48_br *br_get(struct us48_cmic *u, struct net_device *br)
 		b->dev = NULL;
 		b->aware = false;
 		if (!br_any(u))
-			l2u_bpdu_put(u);
+			l2u_traps_put(u);
 		return NULL;
 	}
 	age_set(u, br_get_ageing_time(br));
@@ -2190,7 +2217,8 @@ void us48_sw_unit_init(struct us48_cmic *u)
 {
 	int i;
 
-	u->l2u_bpdu = -1;
+	for (i = 0; i < US48_L2U_TRAPS; i++)
+		u->l2u[i] = -1;
 	for (i = 0; i < US48_BR_MAX; i++) {
 		u->br[i].vid = SW_VID_BASE + i;
 		u->br[i].stg = SW_STG_BASE + i;

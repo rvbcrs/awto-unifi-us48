@@ -1,0 +1,7 @@
+#!/bin/sh
+# Loop protection (UniFi "keepalive", switch.port.N.keepalive): loopd watches the ports listed in /tmp/keepalive (cfg-apply)
+# and error-disables a port its own frames come back on (/run/errdisable/<port>; inform-cmd port-recovery ends it).
+# Off switch: /etc/us48-no-loopd (file exists).
+[ -e /etc/us48-no-loopd ] && exit 0
+[ -x /usr/sbin/loopd ] || exit 0
+/usr/sbin/loopd -f /tmp/keepalive -d /run/errdisable < /dev/null > /dev/null 2>&1 &

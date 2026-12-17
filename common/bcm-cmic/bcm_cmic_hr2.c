@@ -427,6 +427,8 @@ bool bcm_hr2_tx_reap(struct bcm_cmic_unit *u, struct bcm_hr2_dma *d)
 #define GP_CC(l)		(0x10200 | (l))		/* GPORT UMAC COMMAND_CONFIG */
 #define GP_CC_BASE		0x01800058		/* reset released, RX/TX off, 1G code (stock's final init value) */
 #define GP_CC_SWRST		BIT(13)
+#define GP_CC_PAUSE_IGNORE	BIT(8)			/* received pause frames ignored */
+#define GP_CC_IGNORE_TX_PAUSE	BIT(28)			/* no pause frames sent */
 
 static void gp_wr(struct bcm_cmic_unit *u, u8 blk, u32 addr, u32 val)
 {
@@ -656,15 +658,42 @@ bool bcm_hr2_ge_link(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, int *
 	return bmsr & BIT(2);
 }
 
-/* Stock's CC sequence: reset pulse, speed (ETH_SPEED [3:2]: 2 -> 1G, 1 -> 100M), then TX_ENA | RX_ENA. */
+/*
+ * Stock's CC sequence: reset pulse, speed (ETH_SPEED [3:2]: 2 -> 1G, 1 -> 100M), then TX_ENA | RX_ENA. Pause as
+ * negotiated (OpenBCM unimac mac_uni_pause_set: the two ignore bits under the reset pulse).
+ */
 void bcm_hr2_ge_mac_up(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, int speed)
 {
 	u32 sp = speed == 1000 ? 8 : speed == 100 ? 4 : 0;
-	u32 cc = ((GP_CC_BASE | BIT(28)) & ~0xfu) | sp;
+	u32 cc = (GP_CC_BASE & ~0xfu) | sp;
+
+	if (!ge->tx_pause)
+		cc |= GP_CC_IGNORE_TX_PAUSE;
+	if (!ge->rx_pause)
+		cc |= GP_CC_PAUSE_IGNORE;
 
 	gp_wr(u, ge->blk, GP_CC(ge->lane), cc | GP_CC_SWRST);
 	gp_wr(u, ge->blk, GP_CC(ge->lane), cc);
 	gp_wr(u, ge->blk, GP_CC(ge->lane), cc | 3);
+}
+
+/*
+ * OpenBCM mac_uni_frame_max_set: a running RX is switched off around the FRM_LENGTH write, after the time the largest
+ * frame takes at 10M (16 KB: 13 ms).
+ */
+void bcm_hr2_ge_frame_max(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, u16 frame, u16 block_max)
+{
+	u32 cc;
+	bool rx = !bcm_cmic_reg_read(u, ge->blk, GP_CC(ge->lane), &cc, 1, NULL) && (cc & BIT(1));	/* RX_ENA */
+
+	if (rx) {
+		gp_wr(u, ge->blk, GP_CC(ge->lane), cc & ~BIT(1));
+		mdelay(14);
+	}
+	gp_wr(u, ge->blk, 0x10500 | ge->lane, frame);		/* FRM_LENGTH */
+	if (rx)
+		gp_wr(u, ge->blk, GP_CC(ge->lane), cc);
+	gp_wr(u, ge->blk, 0x02020800, block_max);		/* GPORT_CNTMAXSIZE */
 }
 
 void bcm_hr2_ge_mac_down(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge)

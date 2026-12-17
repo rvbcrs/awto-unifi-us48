@@ -313,6 +313,7 @@ static void us48_adjust_link(struct net_device *nd)
 
 	mutex_lock(&p->u->link_lock);
 	if (ph->link) {
+		phy_get_pause(ph, &ge.tx_pause, &ge.rx_pause);
 		bcm_hr2_ge_mac_up(&cu, &ge, ph->speed);
 		WRITE_ONCE(p->speed, ph->speed);
 	} else {
@@ -427,6 +428,7 @@ int us48_phy_connect(struct us48_port *p)
 	if (ret) {
 		netdev_err(p->ndev, "phy_connect_direct failed (%d)\n", ret);
 	} else {
+		linkmode_set_pause(ph->advertising, p->pause_tx, p->pause_rx);	/* phy_start's AN sends it */
 		us48_pse_get(p, ph);
 		us48_ls_port_add(p);
 		us48_phy_dump(ph, "connect");
@@ -495,11 +497,36 @@ static int us48_set_eee(struct net_device *nd, struct ethtool_keee *e)
 	return nd->phydev ? phy_ethtool_set_eee(nd->phydev, e) : -ENODEV;
 }
 
+static void us48_get_pause(struct net_device *nd, struct ethtool_pauseparam *pp)
+{
+	struct us48_port *p = netdev_priv(nd);
+
+	pp->autoneg = AUTONEG_ENABLE;
+	pp->rx_pause = p->pause_rx;
+	pp->tx_pause = p->pause_tx;
+}
+
+/* Pause is negotiated only (ponytail: no forced pause, add when a peer without AN needs it); adjust_link sets the MAC. */
+static int us48_set_pause(struct net_device *nd, struct ethtool_pauseparam *pp)
+{
+	struct us48_port *p = netdev_priv(nd);
+
+	if (!pp->autoneg)
+		return -EOPNOTSUPP;
+	p->pause_rx = pp->rx_pause;
+	p->pause_tx = pp->tx_pause;
+	if (nd->phydev)
+		phy_set_asym_pause(nd->phydev, pp->rx_pause, pp->tx_pause);	/* AN restart when it changed */
+	return 0;
+}
+
 static const struct ethtool_ops us48_copper_ethtool_ops = {
 	.get_link		= ethtool_op_get_link,
 	.get_link_ksettings	= us48_get_ksettings,
 	.set_link_ksettings	= phy_ethtool_set_link_ksettings,
 	.nway_reset		= phy_ethtool_nway_reset,
+	.get_pauseparam		= us48_get_pause,
+	.set_pauseparam		= us48_set_pause,
 	.get_eee		= us48_get_eee,
 	.set_eee		= us48_set_eee,
 	US48_ETHTOOL_STATS_OPS,

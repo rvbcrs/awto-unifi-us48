@@ -711,6 +711,33 @@ struct bcm_hr2_ge us48_ge_of(const struct us48_port *p)
 				    .phy_managed = true };
 }
 
+/* Header, VLAN tag and FCS around the MTU: MTU 1500 = GE_MAX_FRAME, the stock frame size. */
+#define FRAME_OVERHEAD	(ETH_HLEN + VLAN_HLEN + ETH_FCS_LEN)
+#define JUMBO_FRAME	9216			/* UniFi switch.mtu, stock's largest frame */
+
+static u16 ge_frame(const struct us48_port *p)
+{
+	return max_t(u16, p->ndev->mtu + FRAME_OVERHEAD, GE_MAX_FRAME);
+}
+
+/* The MTU as the copper MAC's largest frame; the oversize count of the block follows its largest port. link_lock held. */
+static void ge_frame_set(struct us48_port *p)
+{
+	struct us48_cmic *u = p->u;
+	struct bcm_cmic_unit cu = u->cu;
+	struct bcm_hr2_ge ge = us48_ge_of(p);
+	u16 block_max = 0;
+	int i;
+
+	for (i = 0; i < u->nports; i++) {
+		struct us48_port *q = u->port[i];
+
+		if (q && q->cfg->copper && q->cfg->blk == p->cfg->blk)
+			block_max = max(block_max, ge_frame(q));
+	}
+	bcm_hr2_ge_frame_max(&cu, &ge, ge_frame(p), block_max);
+}
+
 /* Shared core (common/bcm-cmic): copper MAC init, PHY AN, private VLAN, PORT_TAB, link bitmap. First ndo_open, link_lock held. */
 static int copper_enable(struct us48_port *p)
 {
@@ -726,6 +753,7 @@ static int copper_enable(struct us48_port *p)
 	if (!ret) {
 		u->blk_ready |= BIT(p->cfg->blk);
 		p->copper_ready = true;
+		ge_frame_set(p);	/* an MTU set before the first open */
 	}
 	if (p->cfg->front == 1) {
 		mutex_lock(&dbg_lock);
@@ -1708,11 +1736,27 @@ static struct attribute *us48_copper_attrs[] = {
 };
 static const struct attribute_group us48_copper_group = { .attrs = us48_copper_attrs };
 
+/* Jumbo (UniFi switch.jumboframes) is for switched traffic: the CPU path still takes BUF_SZ (larger TX is dropped). */
+static int us48_change_mtu(struct net_device *nd, int mtu)
+{
+	struct us48_port *p = netdev_priv(nd);
+
+	WRITE_ONCE(nd->mtu, mtu);
+	if (p->cfg->copper) {		/* xe: XLMAC RX_MAX_SIZE is 16360 from the init on */
+		mutex_lock(&p->u->link_lock);
+		if (p->copper_ready)
+			ge_frame_set(p);
+		mutex_unlock(&p->u->link_lock);
+	}
+	return 0;
+}
+
 static const struct net_device_ops us48_netdev_ops = {
 	.ndo_open		= us48_open,
 	.ndo_stop		= us48_stop,
 	.ndo_eth_ioctl		= phy_do_ioctl_running,
 	.ndo_start_xmit		= us48_xmit,
+	.ndo_change_mtu		= us48_change_mtu,
 	.ndo_get_stats64	= us48_stats64,
 	.ndo_tx_timeout		= us48_tx_timeout,
 	.ndo_set_mac_address	= us48_set_mac,
@@ -1990,9 +2034,7 @@ int us48_probe_common(struct device *dev, struct device *dma_dev, void __iomem *
 		nd->netdev_ops = &us48_netdev_ops;
 		nd->watchdog_timeo = HZ;	/* one frame completes in us; 1 s = stuck, logged + aborted */
 		nd->min_mtu = ETH_MIN_MTU;
-		nd->max_mtu = BUF_SZ - ETH_HLEN - VLAN_HLEN - ETH_FCS_LEN - 4;
-		if (p->cfg->copper)
-			nd->max_mtu = GE_MAX_FRAME - ETH_HLEN - ETH_FCS_LEN;	/* MAC passes 1522: MTU 1504 untagged, or 1500 + tag */
+		nd->max_mtu = JUMBO_FRAME - FRAME_OVERHEAD;	/* us48_change_mtu */
 		/* Fixed locally administered MACs: one L2 entry per port, no growth across loads. */
 		eth_hw_addr_set(nd, (const u8[ETH_ALEN]){ US48_MAC_PREFIX, p->cfg->front });
 		strscpy(nd->name, p->cfg->name, IFNAMSIZ);

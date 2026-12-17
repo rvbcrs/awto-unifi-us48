@@ -150,6 +150,7 @@ struct bcm_hr2_ge {
 	bool external_phy;		/* BCM54282 octal on external MIIM bus 0, lane 0 at phy - lane */
 	bool blk_ready;
 	bool phy_managed;		/* a phylib driver (Linux) owns the PHY: bring-up does the octal top reset only */
+	bool tx_pause, rx_pause;	/* mac_up: pause the link negotiated; false = the MAC sends none / ignores received ones */
 };
 
 /* GPORT MAC init, PHY AN start (unless phy_managed), private VLAN, PORT_VID, EGR_ENABLE, link bitmap. */
@@ -285,8 +286,10 @@ int bcm_hr2_ge_l2_cpu(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, cons
 int bcm_hr2_ge_phy_power(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, bool on);
 /* GPHY link (BMSR latched, read twice); *speed = 10/100/1000 from the partner abilities. */
 bool bcm_hr2_ge_link(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, int *speed);
-/* MAC speed + RX/TX on (link up). */
+/* MAC speed + pause (ge->tx_pause, ge->rx_pause) + RX/TX on (link up). */
 void bcm_hr2_ge_mac_up(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, int speed);
+/* Largest frame the MAC takes (FRM_LENGTH, the port) and above which the MIB counts oversize (GPORT_CNTMAXSIZE, block-wide). */
+void bcm_hr2_ge_frame_max(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge, u16 frame, u16 block_max);
 /* MAC RX/TX off (link down). */
 void bcm_hr2_ge_mac_down(struct bcm_cmic_unit *u, const struct bcm_hr2_ge *ge);
 /* PORT_TAB[lport].PORT_VID back to VLAN 1, MAC off (shutdown). */

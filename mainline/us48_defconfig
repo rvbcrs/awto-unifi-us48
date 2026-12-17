@@ -101,6 +101,12 @@ CONFIG_PHYLIB=y
 CONFIG_BROADCOM_PHY=y
 CONFIG_ETHTOOL_NETLINK=y
 CONFIG_TUN=y
+# netconsole (kernel log over UDP; the controller's netconsole.* keys, cfg-apply): dynamic targets in configfs (rc.sh).
+# An nbcon console (CON_NBCON_ATOMIC_UNSAFE): printed from its kthread, atomically only at panic, so us48_xmit (one
+# TX ring for every port, tx_lock without irqsave) is never re-entered from a printk in IRQ context.
+CONFIG_NETCONSOLE=y
+CONFIG_NETCONSOLE_DYNAMIC=y
+CONFIG_CONFIGFS_FS=y
 # SFP cages (#21): sfp sockets (ID, DDM hwmon, ethtool -m, hot-plug, TX disable) + phylink for the xe ports; PHYLINK prompt = mainline/0025
 CONFIG_PHYLINK=y
 CONFIG_SFP=y

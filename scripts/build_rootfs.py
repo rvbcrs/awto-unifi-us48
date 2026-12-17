@@ -14,6 +14,12 @@
 - lldpd (1.0.23, static, #198) /usr/sbin/lldpd + lldpcli; S07us48-lldpd starts it.
 - sfpwatch (awto-sfp-core sfpwatch/, POSIX sh) /usr/sbin/sfpwatch + generated /etc/sfpwatch.conf; S08us48-sfpwatch starts it (#139).
 - ethtool (7.2, static, netlink via libmnl) likewise, /usr/sbin/ethtool (SFP `ethtool -m`, #21); cached in tmp/rootfs/tools-bin/ethtool.
+- snmpd (net-snmp 5.9.5.2, static mini agent: MIB-II system + IF-MIB, v1/v2c, no MIB files, no OpenSSL; #36)
+  /usr/sbin/snmpd; cfg-apply starts it from the controller's switch.snmp.*; cached in tmp/rootfs/tools-bin/snmpd.
+- mstpd + mstpctl (mstpd 0.2.0, static, built without autotools): RSTP for br0 in user space, /sbin/bridge-stp starts it
+  when the kernel bridge turns STP on; cfg-apply sets version, priority and per-port STP from switch.stp.*; cached in
+  tmp/rootfs/tools-bin/.
+- loopd (tools/loopd.c): loop protection (UniFi "keepalive"), S32loopd starts it; selftest loopd -T.
 
 - --tools (#84, debug image only): static test tools into <stage>/usr/bin: memtester, cyclictest (rt-tests, with the
   tools/numa-stub libnuma stand-in), tinymembench, plus tools/us48bench.c, tools/rngtest.c, tools/pktblast.c (#203). Built tools are cached in
@@ -90,6 +96,12 @@ TINYMEMBENCH = ("tinymembench-a2cf6d7e382e3aea1eb39173174d9fa28cad15f3",  # ssvb
 # lldpd (#198): static, embedded libevent, no readline/snmp/xml; 1 s tx / hold 4 from awto-sfp-core peerwatch/peerwatch.conf
 LLDPD = ("lldpd-1.0.23", "https://github.com/lldpd/lldpd/releases/download/1.0.23/lldpd-1.0.23.tar.gz",
          "e30284aa015d518345b67e7d1eae3aa22de7bad10550e760010a104fd77675aa")
+# net-snmp (#36): the controller's SNMP v1/v2c (switch.snmp.*); sha256 checked against SourceForge's md5 767407e1...
+NETSNMP = ("net-snmp-5.9.5.2", "https://downloads.sourceforge.net/project/net-snmp/net-snmp/5.9.5.2/net-snmp-5.9.5.2.tar.gz",
+           "16707719f833184a4b72835dac359ae188123b06b5e42817c00790d7dc1384bf")
+# mstpd: RSTP (UniFi switch.stp.*); GitHub tag archive, the project publishes no release tarball
+MSTPD = ("mstpd-0.2.0", "https://github.com/mstpd/mstpd/archive/refs/tags/0.2.0.tar.gz",
+         "37cbc03ab14763a2d477d2230508ab98c2acec43fa869b985c264d44e125c386")
 SFP_CORE = Path(os.environ.get("AWTO_SFP_CORE_REPO", ROOT.parent / "awto-sfp-core"))
 TOOLS_BIN = WORK / "tools-bin"
 
@@ -358,6 +370,56 @@ def build_ethtool(jobs: int, stage: Path) -> None:
     log(f"ethtool staged: {(dst / 'ethtool').stat().st_size} B")
 
 
+def build_netsnmp(jobs: int, stage: Path) -> None:
+    """snmpd static against musl, mini agent with MIB-II system + IF-MIB only, built once into TOOLS_BIN (delete to rebuild)."""
+    TOOLS_BIN.mkdir(parents=True, exist_ok=True)
+    if not (TOOLS_BIN / "snmpd").exists():
+        src = unpack(NETSNMP, WORK / "src")
+        env = dict(os.environ, PKG_CONFIG_LIBDIR=str(WORK / "no-pkgconfig"))
+        # flags in CFLAGS, not CC: libtool cannot infer its tag from a CC with flags
+        run(["./configure", "--host=arm-linux-musleabi", "--with-defaults", "--with-endianness=little",
+             "--enable-mini-agent", "--disable-applications", "--disable-manuals", "--disable-scripts", "--disable-mibs",
+             "--disable-mib-loading", "--disable-embedded-perl", "--without-perl-modules", "--without-openssl",
+             "--without-pcre", "--without-rpm", "--without-nl", "--disable-shared", "--enable-static", "--disable-ipv6",
+             "--with-transports=UDP", "--with-out-transports=TCP Unix TCPIPv6 UDPIPv6", "--with-mib-modules=if-mib",
+             "--with-persistent-directory=/tmp/net-snmp", "--with-default-snmp-version=2", "--with-sys-contact=",
+             "--with-sys-location=", "--with-logfile=none", "--without-kmem-usage",
+             f"CC={CROSS}gcc", f"CFLAGS={' '.join(ARCH_FLAGS)}", "LDFLAGS=-static", f"AR={CROSS}ar", f"RANLIB={CROSS}ranlib"],
+            cwd=src, env=env)
+        run(["make", f"-j{jobs}", "LDFLAGS=-all-static"], cwd=src, env=env)
+        run([f"{CROSS}strip", str(src / "agent/snmpd")])
+        shutil.copy2(src / "agent/snmpd", TOOLS_BIN / "snmpd")
+    static_only(TOOLS_BIN / "snmpd")
+    dst = stage / "usr/sbin"
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(TOOLS_BIN / "snmpd", dst / "snmpd")
+    log(f"snmpd staged: {(dst / 'snmpd').stat().st_size} B")
+
+
+def build_mstpd(stage: Path) -> None:
+    """mstpd + mstpctl static against musl, built once into TOOLS_BIN (delete to rebuild). No autotools: the sources of
+    the two programs as Makefile.am lists them, and a config.h with what configure would define."""
+    TOOLS_BIN.mkdir(parents=True, exist_ok=True)
+    progs = (("mstpd", ["main.c", "epoll_loop.c", "brmon.c", "bridge_track.c", "libnetlink.c", "mstp.c", "packet.c",
+                        "netif_utils.c", "ctl_socket_server.c", "hmac_md5.c", "driver_deps.c"]),
+             ("mstpctl", ["ctl_main.c", "ctl_socket_client.c"]))
+    if not all((TOOLS_BIN / n).exists() for n, _ in progs):
+        src = unpack(MSTPD, WORK / "src")
+        (src / "config.h").write_text('#define PACKAGE_VERSION "0.2.0"\n#define PACKAGE_BUILD ""\n'
+                                      "#define HAVE_STRUCT_TIMESPEC 1\n#define HAVE_CLOCK_GETTIME 1\n")
+        flags = ["-Os", "-Wall", "-D_REENTRANT", "-D__LINUX__", "-D_GNU_SOURCE", "-I.", '-DMSTPD_PID_FILE="/run/mstpd.pid"']
+        for n, files in progs:
+            run([*cc_cmd(), *flags, "-o", n, *files], cwd=src)
+            run([f"{CROSS}strip", str(src / n)])
+            shutil.copy2(src / n, TOOLS_BIN / n)
+    dst = stage / "usr/sbin"
+    dst.mkdir(parents=True, exist_ok=True)
+    for n, _ in progs:
+        static_only(TOOLS_BIN / n)
+        shutil.copy2(TOOLS_BIN / n, dst / n)
+    log(f"mstpd staged: mstpd {(dst / 'mstpd').stat().st_size} B, mstpctl {(dst / 'mstpctl').stat().st_size} B")
+
+
 def build_lldpd(jobs: int, stage: Path) -> None:
     """lldpd + lldpcli static against musl, built once into TOOLS_BIN (delete to rebuild); peerwatch.conf from awto-sfp-core if present."""
     TOOLS_BIN.mkdir(parents=True, exist_ok=True)
@@ -455,6 +517,14 @@ def build_informd(stage: Path) -> None:
     run([f"{CROSS}strip", str(dst)])
 
 
+def build_loopd(stage: Path) -> None:
+    """tools/loopd.c (loop protection, UniFi keepalive) -> /usr/sbin/loopd (selftest: loopd -T)."""
+    dst = stage / "usr/sbin/loopd"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    run([*cc_cmd(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(dst), str(ROOT / "tools/loopd.c")])
+    run([f"{CROSS}strip", str(dst)])
+
+
 def build_fw_verify(stage: Path) -> None:
     """tools/fw-verify.c (Ed25519 check of the update manifest, TweetNaCl) -> /usr/sbin/fw-verify (selftest: fw-verify -T).
     The two -Wno- cover the unchanged TweetNaCl source (tools/tweetnacl/)."""
@@ -507,8 +577,11 @@ def build(stage: Path, jobs: int = os.cpu_count() or 4, tools: bool = False) -> 
     build_ethtool(jobs, stage)
     (stage / "etc").mkdir(exist_ok=True)
     build_lldpd(jobs, stage)
+    build_netsnmp(jobs, stage)
+    build_mstpd(stage)
     install_sfpwatch(stage)
     build_informd(stage)
+    build_loopd(stage)
     build_fw_verify(stage)
     if tools:
         build_tools(jobs, stage)

@@ -1,0 +1,44 @@
+#!/bin/sh
+# inform-cmd: the device side of informd's controller commands (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 5.3 and 18).
+#   locate on|off        set-locate / unset-locate: system LED fast blink / steady
+#   leds on|off          mgmt_cfg led_enabled (device "LED" setting): port LEDs (us48-leds pattern auto/off), system LED
+#   clear-counters [N]   clear-counters / clear-all-counters: inform-status keeps the base
+#   port-recovery N      port-recovery: end a loop-protection error-disable (loopd): mark gone, port up
+#   R=<root>             prefix for sysfs and /tmp (offline test: scripts/inform_cmd_test.py)
+# No port locate: UniFi Network 10.0.162 sends set-port-locate only to EtherLighting switches.
+# ponytail: "leds" sets the system LED steady, so it ends a running device locate blink until the next set-locate.
+
+R=${R:-}
+SYS=$R/sys/class/leds/white:status
+OFF=$R/tmp/leds-off
+
+wr() { [ -e "$1" ] || return 0; echo "$2" > "$1" 2> /dev/null; }	# no such LED (other board, no driver): skip
+
+steady() { wr $SYS/trigger none; if [ -e $OFF ]; then wr $SYS/brightness 0; else wr $SYS/brightness 1; fi; }
+
+case $1 in
+locate)
+	case $2 in
+	on) wr $SYS/trigger timer; wr $SYS/delay_on 100; wr $SYS/delay_off 100 ;;
+	off) steady ;;
+	*) exit 2 ;;
+	esac ;;
+leds)
+	case $2 in
+	on) rm -f $OFF; wr $R/sys/devices/platform/us48-leds/pattern auto ;;
+	off) : > $OFF; wr $R/sys/devices/platform/us48-leds/pattern off ;;
+	*) exit 2 ;;
+	esac
+	steady ;;
+clear-counters)
+	shift
+	exec inform-status clear "$@" ;;
+port-recovery)
+	case $2 in '' | 0* | *[!0-9]*) exit 2 ;; esac
+	rm -f "$R/run/errdisable/$2"
+	i=ge$2; [ -e "$R/sys/class/net/$i" ] || i=xe$2
+	exec ip link set "$i" up ;;
+*)
+	echo "usage: inform-cmd locate on|off | leds on|off | clear-counters [N] | port-recovery N" >&2
+	exit 2 ;;
+esac

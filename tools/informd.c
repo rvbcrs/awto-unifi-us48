@@ -8,11 +8,14 @@
  *   noop        new interval
  *   setparam    mgmt_cfg authkey / cfgversion / use_aes_gcm / inform_url -> state file;
  *               system_cfg -> the config file, then the apply command (cfg-apply)
- *   cmd         set-locate / unset-locate: reported back as "locating" (no locate LED driver yet);
+ *   cmd         set-locate / unset-locate (also reported back as "locating"), clear-counters with "port" N,
+ *               clear-all-counters, port-recovery with "port" N: inform-cmd (system LED, counter base, loop
+ *               protection error-disable);
  *               power-cycle with "port" N: the apply command with -p N (PoE off, wait, on)
+ *   mgmt_cfg led_enabled: inform-cmd leds on|off, when it changes
  *   reboot      the reboot command
- *   setdefault  back to the default key, the users command with "default" (ui/ubnt logins again; the running
- *               config stays until reboot)
+ *   setdefault  back to the default key, then the default command (syswrapper.sh restore-default controller: the
+ *               controller's settings go, ui/ubnt logins again, reboot), as stock
  *   upgrade, cmd fwupdate: the stock URL is ignored, so a stock image is never written. "version" (the controller's
  *               target) goes to fw-version next to the state file, which inform-status reports from then on, so the
  *               controller sees the update as done; then "fw-update feed" installs a newer signed build of this
@@ -25,8 +28,12 @@
  * No built-in URL: rc.d/S30informd gives the stock default with -u (http://unifi:8080/inform); a URL in the state
  * file (set-inform, set-adopt, or the controller) wins; -p keeps -u over it.
  * While not adopted the payload carries "fingerprint" from /run/fingerprint (MD5 of the SSH RSA host key), as stock.
- * The first HTTP answer of any status creates /run/informd.http: fw-update commit takes it as proof that a trial boot
- * reaches the controller.
+ * Each HTTP answer of any status rewrites /run/informd.http: fw-update commit takes it as proof that a trial boot
+ * reaches the controller, mgmt-net try its mtime as proof that a new management address does.
+ * While not adopted (and not pinned) the inform URL from DHCP option 43 wins (/run/informd.dhcp-url, the udhcpc script).
+ * UDP 10001 discovery (docs 7.2, 18): while not adopted a v2 beacon (version 2, command 6) each round, which UniFi Network
+ * lists as a device waiting for adoption (it then adopts over SSH: syswrapper.sh set-adopt); a v1 request (01 00 00 00)
+ * is answered with the same TLVs (version 1, command 0) for discovery tools. Identity: "<status-cmd> ident".
  * The status output must not carry the keys the agent adds: default, state, locating, inform_url, inform_ip, cfgversion.
  * The state file may live on flash (set-inform uses /config when it is mounted): it is written only when it changes, and
  * its cfgversion counts only while the config file exists, so after a reboot the controller sends the config again.
@@ -35,7 +42,11 @@
  */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -46,6 +57,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <netinet/in.h>
 
 #define DEFAULT_KEY "ba86f2bbe107c7c57eb5f2690775c712"
 #define MAX_RESP (4 << 20)
@@ -656,9 +670,10 @@ static struct {
 	int gcm, locating, interval, reboot, defaulted;
 } S = { .interval = 10 };
 static const char *state_path = "/tmp/informd.state", *cfg_path = "/tmp/system.cfg", *status_cmd = "/usr/sbin/inform-status",
-		  *apply_cmd = "/usr/sbin/cfg-apply", *reboot_cmd = "reboot", *users_cmd = "/usr/sbin/ssh-users default",
-		  *fw_cmd = "/usr/sbin/fw-update feed", *answered_path = "/run/informd.http";
-static int pin, answered;
+		  *apply_cmd = "/usr/sbin/cfg-apply", *reboot_cmd = "reboot", *default_cmd = "/usr/bin/syswrapper.sh restore-default controller",
+		  *fw_cmd = "/usr/sbin/fw-update feed", *answered_path = "/run/informd.http", *cmd_hook = "/usr/sbin/inform-cmd",
+		  *dhcp_path = "/run/informd.dhcp-url";	/* the controller from DHCP option 43 (udhcpc default.script) */
+static int pin;
 
 /* A firmware version as the controller sends it (7.6.11.17272): 1..40 of [0-9A-Za-z.+-], starting with a digit. */
 static int safe_version(const char *v)
@@ -696,6 +711,183 @@ static void save_fw_version(const char *v)
 }
 
 static void set(char *dst, size_t n, const char *v) { snprintf(dst, n, "%s", v); }
+
+static int parse_mac(const char *s, uint8_t mac[6]);
+
+/* UDP 10001 discovery: identity from "<status-cmd> ident", read until it gives a MAC. */
+static struct { char mac[18], model[32], version[64], req[16], hashid[17]; unsigned sysid; } I;
+static int disc_fd = -1;
+static uint32_t disc_seq;
+
+static void load_ident(void)
+{
+	char cmd[300], l[128], *v;
+	FILE *p;
+
+	snprintf(cmd, sizeof cmd, "%s ident", status_cmd);
+	if (!(p = popen(cmd, "r")))
+		return;
+	while (fgets(l, sizeof l, p)) {
+		if (!(v = strchr(l, '=')))
+			continue;
+		*v++ = 0;
+		v[strcspn(v, "\n")] = 0;
+		if (!strcmp(l, "mac"))
+			set(I.mac, sizeof I.mac, v);
+		else if (!strcmp(l, "model"))
+			set(I.model, sizeof I.model, v);
+		else if (!strcmp(l, "version"))
+			set(I.version, sizeof I.version, v);
+		else if (!strcmp(l, "required_version"))
+			set(I.req, sizeof I.req, v);
+		else if (!strcmp(l, "hash_id"))
+			set(I.hashid, sizeof I.hashid, v);
+		else if (!strcmp(l, "sysid"))
+			I.sysid = (unsigned)strtoul(v, NULL, 0);
+	}
+	pclose(p);
+}
+
+static size_t tlv(uint8_t *b, size_t o, size_t cap, int t, const void *v, size_t n)
+{
+	if (o + 3 + n > cap)
+		return o;
+	b[o] = (uint8_t)t, b[o + 1] = (uint8_t)(n >> 8), b[o + 2] = (uint8_t)n;
+	memcpy(b + o + 3, v, n);
+	return o + 3 + n;
+}
+
+static size_t tlv32(uint8_t *b, size_t o, size_t cap, int t, uint32_t v)
+{
+	uint8_t x[4] = { (uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v };
+
+	return tlv(b, o, cap, t, x, 4);
+}
+
+/* version 2 command 6 = beacon (seq > 0), version 1 command 0 = reply to a v1 request; 0 when there is no identity yet */
+static size_t disc_packet(uint8_t *b, size_t cap, int ver, int cmd, const struct in_addr *ips, int nip, const char *host,
+			  uint32_t up, uint32_t seq)
+{
+	uint8_t mac[6], m[10], h[8], sid[2] = { (uint8_t)(I.sysid >> 8), (uint8_t)I.sysid }, def = !S.key[0], loc = !!S.locating;
+	size_t o = 4;
+	int i;
+
+	if (parse_mac(I.mac, mac))
+		return 0;
+	for (i = 0; i < nip; i++) {	/* MAC + IP, one per address */
+		memcpy(m, mac, 6), memcpy(m + 6, &ips[i], 4);
+		o = tlv(b, o, cap, 0x02, m, 10);
+	}
+	o = tlv(b, o, cap, 0x01, mac, 6);
+	o = tlv32(b, o, cap, 0x0a, up);
+	o = tlv(b, o, cap, 0x0b, host, strlen(host));
+	o = tlv(b, o, cap, 0x0c, I.model, strlen(I.model));		/* platform */
+	o = tlv(b, o, cap, 0x03, I.version, strlen(I.version));		/* firmware */
+	o = tlv(b, o, cap, 0x16, I.version, strlen(I.version));
+	o = tlv(b, o, cap, 0x15, I.model, strlen(I.model));
+	o = tlv(b, o, cap, 0x10, sid, 2);
+	o = tlv(b, o, cap, 0x17, &def, 1);
+	o = tlv(b, o, cap, 0x18, &loc, 1);
+	o = tlv(b, o, cap, 0x13, mac, 6);
+	if (ver == 2)
+		o = tlv32(b, o, cap, 0x12, seq);
+	o = tlv(b, o, cap, 0x1b, I.req, strlen(I.req));
+	if (!unhex(I.hashid, h, 8))
+		o = tlv(b, o, cap, 0x27, h, 8);
+	b[0] = (uint8_t)ver, b[1] = (uint8_t)cmd, b[2] = (uint8_t)((o - 4) >> 8), b[3] = (uint8_t)(o - 4);
+	return o;
+}
+
+static void disc_send(int ver, int cmd, const struct sockaddr_in *to)
+{
+	struct in_addr ips[8];
+	struct ifaddrs *a, *i;
+	struct timespec ts;
+	char host[65] = "";
+	uint8_t b[600];
+	int nip = 0;
+	size_t n;
+
+	if (!I.mac[0])
+		load_ident();
+	if (!getifaddrs(&a)) {
+		for (i = a; i && nip < 8; i = i->ifa_next)
+			if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK))
+				ips[nip++] = ((struct sockaddr_in *)(void *)i->ifa_addr)->sin_addr;
+		freeifaddrs(a);
+	}
+	gethostname(host, sizeof host - 1);
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	if (nip && (n = disc_packet(b, sizeof b, ver, cmd, ips, nip, host, (uint32_t)ts.tv_sec, ver == 2 ? ++disc_seq : 0)))
+		sendto(disc_fd, b, n, 0, (const struct sockaddr *)to, sizeof *to);
+}
+
+static void disc_open(void)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(10001) };
+	struct ip_mreq m = { .imr_interface.s_addr = htonl(INADDR_ANY) };
+	int one = 1;
+
+	if ((disc_fd = socket(AF_INET, SOCK_DGRAM, 0)) < 0)
+		return;
+	fcntl(disc_fd, F_SETFD, FD_CLOEXEC);	/* not into inform-status, cfg-apply, fw-update */
+	setsockopt(disc_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	setsockopt(disc_fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+	if (bind(disc_fd, (struct sockaddr *)&a, sizeof a)) {
+		say("discovery: UDP 10001: %s", strerror(errno));
+		close(disc_fd), disc_fd = -1;
+		return;
+	}
+	/* the group discovery tools send v1 requests to; fails without a multicast route yet: then broadcast only */
+	m.imr_multiaddr.s_addr = inet_addr("233.89.188.1");
+	setsockopt(disc_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof m);
+}
+
+/* The wait between informs: answers v1 discovery requests meanwhile. */
+static void disc_wait(unsigned s)
+{
+	struct timespec t0, t;
+	uint8_t b[64];
+
+	if (disc_fd < 0) {
+		sleep(s);
+		return;
+	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		struct pollfd p = { .fd = disc_fd, .events = POLLIN };
+		struct sockaddr_in from;
+		socklen_t fl = sizeof from;
+		long left;
+
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		if ((left = (long)s * 1000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000)) <= 0)
+			return;
+		if (poll(&p, 1, (int)left) <= 0)
+			continue;
+		if (recvfrom(disc_fd, b, sizeof b, 0, (struct sockaddr *)&from, &fl) == 4 && b[0] == 1 && !b[1] && !b[2] && !b[3])
+			disc_send(1, 0, &from);
+	}
+}
+
+/* Not adopted and not pinned (-p): the inform URL from DHCP option 43, as stock; read before each inform. */
+static void dhcp_url(void)
+{
+	char u[sizeof S.url];
+	size_t n = 0;
+	FILE *f;
+
+	if (S.key[0] || pin || !(f = fopen(dhcp_path, "r")))
+		return;
+	if (fgets(u, sizeof u, f))
+		n = strcspn(u, "\n");
+	fclose(f);
+	u[n] = 0;
+	if (!n || strncmp(u, "http://", 7) || !strcmp(u, S.url))
+		return;
+	set(S.url, sizeof S.url, u);
+	say("DHCP option 43: -> %s", u);
+}
 
 static void load_state(void)
 {
@@ -754,8 +946,42 @@ static int write_file(const char *path, const char *data)
 	return fclose(f) || rename(tmp, path) ? -1 : 0;
 }
 
+/* inform-cmd arguments for a device command: 0 with out = "" when it is none of these, -1 for a bad port.
+ * Not here: set-port-locate, which UniFi Network 10.0.162 sends only to EtherLighting switches (MCAD_INFORM_PROTOCOL 18). */
+static int dev_cmd(const char *c, const char *msg, char *out, size_t n)
+{
+	out[0] = 0;
+	if (!strcmp(c, "set-locate") || !strcmp(c, "unset-locate")) {
+		snprintf(out, n, "locate %s", *c == 's' ? "on" : "off");
+	} else if (!strcmp(c, "clear-all-counters")) {
+		snprintf(out, n, "clear-counters");
+	} else if (!strcmp(c, "clear-counters") || !strcmp(c, "port-recovery")) {
+		char *p = jget(msg, "port"), *e = "";
+		long i = p ? strtol(p, &e, 10) : 0;
+		int bad = !p || *e || i < 1 || i > 64;
+
+		free(p);
+		if (bad)
+			return -1;
+		snprintf(out, n, "%s %ld", c, i);
+	}
+	return 0;
+}
+
+static void run_hook(const char *arg)
+{
+	char cmd[300];
+
+	snprintf(cmd, sizeof cmd, "%s %s", cmd_hook, arg);
+	say("%s", cmd);
+	if (system(cmd))
+		say("%s failed", cmd);
+}
+
 static void mgmt_cfg(char *cfg)	/* key=value lines */
 {
+	static int leds = -1;
+
 	for (char *line = strtok(cfg, "\n"); line; line = strtok(NULL, "\n")) {
 		char *v = strchr(line, '=');
 		uint8_t k[16];
@@ -768,6 +994,9 @@ static void mgmt_cfg(char *cfg)	/* key=value lines */
 				say("setparam: authkey is not 32 hex digits, ignored");
 			else if (strcmp(v, S.key))
 				set(S.key, sizeof S.key, v), say("setparam: new authkey");
+		} else if (!strcmp(line, "led_enabled") && leds != !!strcmp(v, "false")) {
+			leds = !!strcmp(v, "false");	/* only on a change: "leds" also ends a locate blink */
+			run_hook(leds ? "leds on" : "leds off");
 		} else if (!strcmp(line, "cfgversion")) {
 			set(S.cfgver, sizeof S.cfgver, v);
 		} else if (!strcmp(line, "use_aes_gcm")) {
@@ -784,7 +1013,7 @@ static void mgmt_cfg(char *cfg)	/* key=value lines */
 /* one controller answer; returns 1 when it counts as managed */
 static int handle(const char *msg)
 {
-	char *t = jget(msg, "_type"), *c = jget(msg, "cmd"), *v;
+	char *t = jget(msg, "_type"), *c = jget(msg, "cmd"), *v, arg[200] = "";
 	int managed = 1;
 
 	if (!t) {
@@ -823,9 +1052,10 @@ static int handle(const char *msg)
 		if (system(cmd))
 			say("%s failed to start", fw_cmd);
 		free(ver);
-	} else if (!strcmp(t, "cmd") && c && (!strcmp(c, "set-locate") || !strcmp(c, "unset-locate"))) {
-		S.locating = !strcmp(c, "set-locate");
-		say("locate %s", S.locating ? "on" : "off");
+	} else if (!strcmp(t, "cmd") && c && dev_cmd(c, msg, arg, sizeof arg) == 0 && arg[0]) {
+		if (!strcmp(c, "set-locate") || !strcmp(c, "unset-locate"))
+			S.locating = *c == 's';
+		run_hook(arg);
 	} else if (!strcmp(t, "cmd") && c && !strcmp(c, "power-cycle")) {
 		char cmd[600], *e = "";
 		long p = (v = jget(msg, "port")) ? strtol(v, &e, 10) : 0;
@@ -845,7 +1075,7 @@ static int handle(const char *msg)
 		S.key[0] = S.cfgver[0] = 0;
 		S.gcm = managed = 0;
 		S.defaulted = 1;
-		say("setdefault: back to the default key; the running config stays until reboot");
+		say("setdefault: back to the default key, then %s", default_cmd);
 	} else {
 		say("%s%s%s: not acted on", t, c ? " " : "", c ? c : "");
 	}
@@ -1032,6 +1262,73 @@ static int selftest(void)
 			return say("selftest: JSON"), 1;
 		free(t), free(num), free(str), free(b);
 	}
+	{	/* controller commands -> inform-cmd arguments; only fixed words and checked port numbers reach the shell */
+		char o[128];
+
+		if (dev_cmd("set-locate", "{}", o, sizeof o) || strcmp(o, "locate on") ||
+		    dev_cmd("unset-locate", "{}", o, sizeof o) || strcmp(o, "locate off") ||
+		    dev_cmd("clear-counters", "{\"port\":7}", o, sizeof o) || strcmp(o, "clear-counters 7") ||
+		    dev_cmd("clear-counters", "{\"port\":\"7;reboot\"}", o, sizeof o) != -1 ||
+		    dev_cmd("clear-counters", "{}", o, sizeof o) != -1 ||
+		    dev_cmd("clear-all-counters", "{}", o, sizeof o) || strcmp(o, "clear-counters") ||
+		    dev_cmd("port-recovery", "{\"port\":4}", o, sizeof o) || strcmp(o, "port-recovery 4") ||
+		    dev_cmd("port-recovery", "{\"port\":\"4;x\"}", o, sizeof o) != -1 ||
+		    dev_cmd("power-cycle", "{\"port\":3}", o, sizeof o) || o[0] ||
+		    dev_cmd("set-port-locate", "{\"ports\":[{\"0515FF\":[5]}]}", o, sizeof o) || o[0])
+			return say("selftest: device commands"), 1;
+	}
+	{	/* DHCP option 43 (udhcpc script): taken only while not adopted */
+		char tmp[] = "/tmp/informd-selftest-XXXXXX";
+		int fd = mkstemp(tmp);
+		int ok = fd >= 0 && write(fd, "http://192.168.1.20:8080/inform\n", 32) == 32;
+
+		if (fd >= 0)
+			close(fd);
+		dhcp_path = tmp;
+		S.key[0] = 0;
+		set(S.url, sizeof S.url, "http://unifi:8080/inform");
+		dhcp_url();
+		ok = ok && !strcmp(S.url, "http://192.168.1.20:8080/inform");
+		set(S.key, sizeof S.key, "0123456789abcdef0123456789abcdef");
+		set(S.url, sizeof S.url, "http://10.0.0.1:8080/inform");
+		dhcp_url();
+		ok = ok && !strcmp(S.url, "http://10.0.0.1:8080/inform");
+		unlink(tmp);
+		S.key[0] = S.url[0] = 0;
+		if (!ok)
+			return say("selftest: DHCP option 43"), 1;
+	}
+	{	/* UDP 10001 discovery: the beacon as UniFi Network 10.0.162 lists it (live, MCAD_INFORM_PROTOCOL.md 18); v1 without seq */
+		static const uint8_t want[] = {
+			0x02, 0x06, 0x00, 0x89, 0x02, 0x00, 0x0a, 0x02, 0x00, 0x24, 0x25, 0x00, 0x03, 0xc0, 0xa8, 0x01,
+			0x14, 0x01, 0x00, 0x06, 0x02, 0x00, 0x24, 0x25, 0x00, 0x03, 0x0a, 0x00, 0x04, 0x00, 0x00, 0x30,
+			0x39, 0x0b, 0x00, 0x04, 0x75, 0x73, 0x32, 0x34, 0x0c, 0x00, 0x08, 0x55, 0x53, 0x32, 0x34, 0x50,
+			0x32, 0x35, 0x30, 0x03, 0x00, 0x0c, 0x37, 0x2e, 0x36, 0x2e, 0x31, 0x31, 0x2e, 0x31, 0x37, 0x32,
+			0x37, 0x32, 0x16, 0x00, 0x0c, 0x37, 0x2e, 0x36, 0x2e, 0x31, 0x31, 0x2e, 0x31, 0x37, 0x32, 0x37,
+			0x32, 0x15, 0x00, 0x08, 0x55, 0x53, 0x32, 0x34, 0x50, 0x32, 0x35, 0x30, 0x10, 0x00, 0x02, 0xeb,
+			0x31, 0x17, 0x00, 0x01, 0x01, 0x18, 0x00, 0x01, 0x01, 0x13, 0x00, 0x06, 0x02, 0x00, 0x24, 0x25,
+			0x00, 0x03, 0x12, 0x00, 0x04, 0x00, 0x00, 0x00, 0x07, 0x1b, 0x00, 0x06, 0x34, 0x2e, 0x30, 0x2e,
+			0x37, 0x32, 0x27, 0x00, 0x08, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+		struct in_addr ip = { htonl(0xc0a80114) };
+		uint8_t b[600];
+		size_t n;
+
+		set(I.mac, sizeof I.mac, "02:00:24:25:00:03");
+		set(I.model, sizeof I.model, "US24P250");
+		set(I.version, sizeof I.version, "7.6.11.17272");
+		set(I.req, sizeof I.req, "4.0.72");
+		set(I.hashid, sizeof I.hashid, "0011223344556677");
+		I.sysid = 0xeb31;
+		S.key[0] = 0;
+		S.locating = 1;
+		n = disc_packet(b, sizeof b, 2, 6, &ip, 1, "us24", 12345, 7);
+		if (n != sizeof want || memcmp(b, want, n))
+			return say("selftest: discovery beacon (%zu bytes)", n), 1;
+		n = disc_packet(b, sizeof b, 1, 0, &ip, 1, "us24", 12345, 0);
+		if (n != sizeof want - 7 || b[0] != 1 || b[1] != 0 || b[3] != sizeof want - 11)
+			return say("selftest: discovery v1 reply (%zu bytes)", n), 1;
+		S.locating = 0;
+	}
 	if (!safe_version("7.6.11.17272") || !safe_version("8.0.0-beta+1") || safe_version("") || safe_version("v7") ||
 	    safe_version("7;reboot") || safe_version("7 6") || safe_version("7.6.11.17272.1234567890123456789012345678"))
 		return say("selftest: safe_version"), 1;
@@ -1076,6 +1373,8 @@ int main(int argc, char **argv)
 	if (S.key[0])
 		S.gcm = 1;	/* stock: a non-default key means GCM from the start */
 	say("-> %s (%s key)", S.url, S.key[0] ? "adopted" : "default");
+	if (!once)
+		disc_open();
 	for (;;) {
 		uint8_t key[16];
 		char *msg;
@@ -1083,13 +1382,14 @@ int main(int argc, char **argv)
 
 		if (unhex(S.key[0] ? S.key : DEFAULT_KEY, key, 16))
 			unhex(DEFAULT_KEY, key, 16), S.key[0] = 0;
+		dhcp_url();
 		code = inform(key, &msg);
 		n++;
-		if (code > 0 && !answered) {	/* any HTTP answer: network and controller work (fw-update commit) */
+		if (code > 0) {	/* any HTTP answer: network and controller work; the mtime says when (fw-update, mgmt-net) */
 			FILE *a = fopen(answered_path, "w");
 
 			if (a)
-				fclose(a), answered = 1;
+				fclose(a);
 		}
 		if (msg) {
 			char *t = jget(msg, "_type");
@@ -1114,10 +1414,10 @@ int main(int argc, char **argv)
 			S.gcm = !S.gcm;	/* stock alternates CBC/GCM while failing in the default state */
 		}
 		save_state();
-		if (S.defaulted) {	/* after save_state: the default logins go with the default key */
+		if (S.defaulted) {	/* after save_state: settings and logins go with the key, then reboot */
 			S.defaulted = 0;
-			if (system(users_cmd))
-				say("%s failed", users_cmd);
+			if (system(default_cmd))
+				say("%s failed", default_cmd);
 		}
 		if (S.reboot) {
 			say("reboot requested by the controller: %s", reboot_cmd);
@@ -1127,6 +1427,11 @@ int main(int argc, char **argv)
 		}
 		if (once)
 			return code == 200 ? 0 : 1;
-		sleep((unsigned)(code == 200 ? S.interval : S.interval < 15 ? S.interval : 15));
+		if (!S.key[0] && disc_fd >= 0) {	/* beacon while not adopted, as stock */
+			struct sockaddr_in bc = { .sin_family = AF_INET, .sin_port = htons(10001), .sin_addr.s_addr = htonl(INADDR_BROADCAST) };
+
+			disc_send(2, 6, &bc);
+		}
+		disc_wait((unsigned)(code == 200 ? S.interval : S.interval < 15 ? S.interval : 15));
 	}
 }

@@ -1,0 +1,26 @@
+#!/bin/sh
+# /sbin/bridge-stp <bridge> start|stop: the kernel bridge asks this when STP goes on or off. Exit 0 on start = STP runs in
+# user space: mstpd (RSTP, the stock default; cfg-apply sets version, priority and port settings from switch.stp.*).
+# The port states mstpd sets reach the switch through the bridge's switchdev offload. Exit 1 = the kernel's own 802.1D.
+# mstpd can answer only after this script returns (the kernel holds its lock meanwhile), so the bridge is added a second
+# later. When that fails, a marker makes the next start fall back to the kernel's STP, and STP goes off and on to get
+# there (the marker stops a loop when mstpd keeps dying). Off switch: /etc/us48-no-mstpd (file exists).
+M=/run/mstpd-failed
+case $2 in
+start)
+	{ [ -e /etc/us48-no-mstpd ] || [ -e $M ] || [ ! -x /usr/sbin/mstpd ]; } && exit 1
+	pidof mstpd > /dev/null || /usr/sbin/mstpd || exit 1
+	(
+		sleep 1
+		/usr/sbin/mstpctl addbridge "$1" && exit 0
+		echo "bridge-stp: mstpd did not take $1, kernel STP from now on" > /dev/kmsg
+		: > $M
+		echo 0 > "/sys/class/net/$1/bridge/stp_state"
+		echo 1 > "/sys/class/net/$1/bridge/stp_state"
+	) < /dev/null > /dev/null 2>&1 &
+	exit 0 ;;
+stop)
+	/usr/sbin/mstpctl delbridge "$1" > /dev/null 2>&1
+	exit 0 ;;
+esac
+exit 1

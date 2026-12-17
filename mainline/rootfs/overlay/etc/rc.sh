@@ -3,6 +3,7 @@
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 grep -q debugfs /proc/filesystems && mount -t debugfs debugfs /sys/kernel/debug
+grep -q configfs /proc/filesystems && mount -t configfs configfs /sys/kernel/config	# netconsole targets (cfg-apply)
 mount -t devtmpfs devtmpfs /dev
 mkdir -p /dev/pts
 mount -t devpts devpts /dev/pts

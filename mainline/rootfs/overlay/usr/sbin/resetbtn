@@ -1,0 +1,34 @@
+#!/bin/sh
+# resetbtn: the recessed reset button (gpio-keys-polled, KEY_RESTART; in the US-48 DT, the US-24 DT has none: exit).
+# Held 5 s or more: syswrapper.sh restore-default button (the settings back to default, reboot), as stock; the system LED
+# blinks fast from the 5th second on. The controller's system.resetbtn=disabled (cfg-apply: /tmp/resetbtn-off) disables
+# it from 60 s after boot on, as stock (gpiodev resetbtn_age 60): a press in the first minute after power-on always works.
+#   EV=<file> UPT=<file> OFF=<file>   input device, /proc/uptime, the off flag (offline test: scripts/resetbtn_test.py)
+HOLD=5
+EV=${EV:-$(ls /dev/input/event* 2>/dev/null | head -n 1)}	# ponytail: the only input device on these boards
+UPT=${UPT:-/proc/uptime}
+OFF=${OFF:-/tmp/resetbtn-off}
+[ -n "$EV" ] || exit 0
+exec 3< "$EV"
+t0= led=
+while e=$(dd bs=16 count=1 <&3 2> /dev/null | od -An -tu2 -v) && [ -n "$e" ]; do
+	set -- $e	# struct input_event (32-bit ARM) as u16: sec lo/hi, usec lo/hi, type, code, value lo/hi
+	[ "$5" = 1 ] && [ "$6" = 408 ] || continue	# EV_KEY, KEY_RESTART
+	s=$(($1 + $2 * 65536))
+	if [ "$7" = 1 ]; then
+		t0=$s
+		(sleep $HOLD && inform-cmd locate on) & led=$!
+	elif [ "$7" = 0 ] && [ -n "$t0" ]; then
+		kill $led 2> /dev/null
+		h=$((s - t0)) t0=
+		[ $h -ge $HOLD ] || continue
+		read -r up _ < "$UPT"
+		if [ -e "$OFF" ] && [ "${up%.*}" -ge 60 ]; then
+			logger -t resetbtn "held ${h}s: disabled by the controller (system.resetbtn)"
+			inform-cmd locate off
+			continue
+		fi
+		logger -t resetbtn "held ${h}s: restore defaults"
+		exec syswrapper.sh restore-default button
+	fi
+done

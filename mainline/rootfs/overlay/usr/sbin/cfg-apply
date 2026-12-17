@@ -11,14 +11,31 @@
 #     PoE power cycle of a front port whose PoE is on (the controller's "power-cycle" command, via informd)
 #
 # Applied: per port name (ifalias), PoE auto/shutdown (bcm59111 sysfs), fixed speed/duplex or autoneg,
-# admin disable, VLAN membership and native VLAN (bridge vlan, below); DNS servers, NTP servers (ntpd);
+# admin disable, VLAN membership and native VLAN (bridge vlan, below); DNS servers and search domain, NTP servers (ntpd);
 # the site's SSH keys (sshd.auth.key.N.*) next to the image's keys in root's authorized_keys: the owner's
 # choice of 2026-12-14, it gives whoever runs the controller root on the switch; the device credentials
 # (users.N.name/.password/.shell, a crypt hash) as the password logins, in place of ui/ubnt (ssh-users; owner's
-# choice of 2026-12-15, as stock), none when users.status or sshd.auth.passwd is disabled. Everything else that is
-# new or changed is listed as "not applied: <key pattern>" (management IP and management VLAN need a
-# rollback path first, timezone: musl reads only $TZ, encrypted remote syslog, jumbo frames:
-# the GE MAC passes 1522 bytes, ...). Passive 24 V PoE is never set from a remote config.
+# choice of 2026-12-15, as stock), none when users.status or sshd.auth.passwd is disabled; the timezone
+# (system.timezone, a POSIX TZ string: /etc/TZ, read by /etc/profile, as musl reads only $TZ), remote syslog and
+# its level (syslogd restarted with its own time stamps in that zone; the controller's own syslog on port 5514 goes
+# out in plain text, which the controller sends only when the site allows unencrypted syslog), the device name as
+# hostname (resolv.host.1.name), netconsole (netconsole.*: kernel log over UDP, a configfs target), the reset button
+# switched off (system.resetbtn=disabled: a flag resetbtn reads; it still works in the first minute after boot), SNMP
+# v1/v2c read-only (switch.snmp.*: snmpd, MIB-II system + IF-MIB; v3 is not offered, so not sent), the management
+# address on ge1 (netconf.1 address and mask, route.1 with 0.0.0.0 as the default route, dhcpc.1 = DHCP: mgmt-net try,
+# which keeps a new address only when the controller answers there, else goes back; DHCP = this unit's own setting,
+# the image default or /config/us48-net.conf; stock's other eth0 settings describe ge1 as it boots).
+# L2 (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 20): storm control (switch.port.N.stormctrl.*: the driver's storm_ctl, a rate
+# in packets/s taken as 64-byte packets, a level as "N%" of line rate), port security (port-security + .mac.K: static
+# FDB entries and learn_limit "0 drop", so other sources are dropped), RSTP (switch.stp.*: mstpd through mstpctl,
+# stp.port_mode=disabled = BPDU filter + edge port), LLDP-MED voice VLAN (switch.vlan.<i>.port.<N>.voice: an lldpd
+# policy, lldpd restarted), flow control (flowctrl: ethtool -A, pause negotiated; copper ports only), jumbo frames
+# (switch.jumboframes + switch.mtu: the bridged ports' MTU, br0 stays at 1500) and loop protection (keepalive: the
+# ports loopd watches; an admin up or inform-cmd port-recovery ends an error-disable). Everything else that is new or
+# changed is listed as "not applied: <key pattern>" (a management VLAN other than 1: ge1 is a port of its own whose
+# ASIC VLAN drops other tags, see UnifiFW docs/MCAD_INFORM_PROTOCOL.md 19; LLDP-MED off per port or with topology
+# notifications: lldpd has neither).
+# Passive 24 V PoE is never set from a remote config.
 #
 # VLANs (vlan_caps 6 in inform-status): switch.vlan.<i>.id/.mode/.status is the network list, mode
 # untagged for VLAN 1 and tagged for the others, which every port carries by default. A port with a
@@ -44,10 +61,19 @@ PSE=${PSE:-/sys/bus/i2c/drivers/bcm59111}
 RESOLV=${RESOLV:-/etc/resolv.conf}
 BR=${BR:-br0}
 AK=${AK:-/root/.ssh/authorized_keys}	# the image's keys are kept in $AK.image on the first change
+TZF=${TZF:-/etc/TZ}
+NCF=${NCF:-/sys/kernel/config/netconsole}	# configfs, mounted by rc.sh
+RBOFF=${RBOFF:-/tmp/resetbtn-off}	# read by resetbtn
+SNMPCONF=${SNMPCONF:-/tmp/snmpd.conf}
+MEDCONF=${MEDCONF:-/tmp/lldpd-med.conf}	# LLDP-MED voice policies, read by S07us48-lldpd when lldpd starts
+LLDPD_START=${LLDPD_START:-/etc/rc.d/S07us48-lldpd}
+KAF=${KAF:-/tmp/keepalive}	# loop protection: the ports loopd watches
+ERRDIS=${ERRDIS:-/run/errdisable}	# loopd's error-disabled ports, one file each
 UF=${UF:-/tmp/ssh-users}	# password logins, read by ssh-users; on /config when that is on flash
 [ "$UF" = /tmp/ssh-users ] && grep -q ' /config jffs2' /proc/mounts 2>/dev/null && UF=/config/ssh-users
 fail=0
 TAB=$(printf '\t')
+US=$(printf '\037')	# separates the words of one op value that may hold spaces or be empty
 
 show() {	# print a command, quoting arguments that are not plain words
 	s=
@@ -63,6 +89,20 @@ wr() {	# file, content
 	else printf '%s\n' "$2" > "$1" || { echo "cfg-apply: cannot write $1" >&2; fail=1; }; fi
 }
 port_if() { for i in ge$1 xe$1; do [ -e "$NET/$i" ] && { echo "$i"; return; }; done; echo "ge$1"; }
+bridged() {	# port, what: true when the port is a bridge port, else says once per port and what that it is not
+	i=$(port_if "$1")
+	[ -e "$NET/$i/brport" ] && return 0
+	case " $nobr " in *" $1:$2 "*) ;; *) echo "cfg-apply: port $1: $i is not in a bridge, $2 not applied" >&2; nobr="$nobr $1:$2" ;; esac
+	return 1
+}
+mstp() {	# mstpctl, once mstpd has the bridge: /sbin/bridge-stp adds it a second after STP goes on
+	if [ -z "$DRY$mstp_up" ]; then
+		n=0
+		until mstpctl showbridge "$BR" > /dev/null 2>&1 || [ $n -ge 50 ]; do n=$((n + 1)); usleep 100000; done
+		mstp_up=1
+	fi
+	run mstpctl "$@"
+}
 
 pse_en() {	# front port (>= 1) -> its bcm59111 portN_enable file, or fail with "PoE-NN/portN_enable".
 	# Chip PoE-NN carries front ports 4(NN-1)+1..4(NN-1)+4 (bcm59111 bcm_front_port)
@@ -155,13 +195,94 @@ function users(A,   i, b, n, h, sh, s) {	# device credentials as passwd lines "n
 	}
 	return s == "" ? "-" : s
 }
+function w(v) { gsub(/ /, "_", v); return v == "" ? "-" : v }	# one word of a space-separated value, "-" = none
+function logset(A,   r, p) {	# "timezone server level"
+	if (g(A, "syslog.remote.status", "") == "enabled" && g(A, "syslog.remote.ip", "") != "") {
+		p = g(A, "syslog.remote.port", ""); r = A["syslog.remote.ip"] ":" (p == "" ? 514 : p)
+	}
+	return w(g(A, "system.timezone", "")) " " w(r) " " w(g(A, "syslog.level", ""))
+}
+function ncset(A) {	# "host port", "" = off
+	if (g(A, "netconsole.status", "") != "enabled" || g(A, "netconsole.host", "") == "") return ""
+	return w(A["netconsole.host"]) " " w(g(A, "netconsole.port", "6666"))
+}
+function mgmt(A,   ip, m, i, x, b) {	# "dhcp" | "ADDR/LEN[ GW]" | "" (no addressing keys); mgmt-net checks the words
+	ip = g(A, "netconf.1.ip", "")
+	if (g(A, "dhcpc.1.status", "") == "enabled" || ip == "0.0.0.0") return "dhcp"
+	if (ip == "") return ""
+	split(g(A, "netconf.1.netmask", ""), m, "."); b = 0
+	for (i = 1; i <= 4; i++) for (x = m[i] + 0; x > 0; x = int(x / 2)) b += x % 2	# a mask: its bit count is the prefix
+	ip = ip "/" b
+	if (g(A, "route.1.status", "enabled") == "enabled" && g(A, "route.1.ip", "") == "0.0.0.0" && g(A, "route.1.gateway", "") != "")
+		ip = ip " " A["route.1.gateway"]
+	return ip
+}
+function dns(A) { return servers(A, "resolv.nameserver", "ip", 4) sprintf("%c", 31) g(A, "resolv.search", "") }
+function snmpset(A,   c, l, n, u) {	# community US location US contact, "" = off
+	if (g(A, "switch.snmp.status", "") != "enabled") return ""
+	c = g(A, "switch.snmp.community.public.name", ""); l = g(A, "switch.snmp.location", ""); n = g(A, "switch.snmp.contact", "")
+	gsub(/[[:cntrl:]]/, "", c); gsub(/[[:cntrl:]]/, "", l); gsub(/[[:cntrl:]]/, "", n)
+	u = sprintf("%c", 31)
+	return c u l u n
+}
+function storm(A, b, p, report,   t, c, i, v, r, s) {	# storm_ctl "bc umc dlf": kbit/s, "N%" of line rate, 0 = not metered
+	if (g(A, b "stormctrl.status", "") != "enabled") return "off"
+	t = g(A, b "stormctrl.type", "rate"); split("bcast mcast ucast", c, " ")
+	for (i = 1; i <= 3; i++) {
+		v = g(A, b "stormctrl." c[i], ""); r = 0
+		if (v != "" && (v !~ /^[0-9]+$/ || (t != "rate" && t != "level") || v + 0 > (t == "level" ? 100 : 14880000))) {
+			if (report) out("bad", p, "storm control " t " " c[i] "=" v)
+		} else if (v != "") {
+			if (t == "level") r = (v + 0) "%"
+			else { r = int((v * 512 + 999) / 1000); if (r < 1) r = 1 }	# packets/s at 64 bytes; 0 = the meter floor
+		}
+		s = s (i > 1 ? " " : "") r
+	}
+	return s
+}
+function psec(A, b, p, report,   i, m, s) {	# "off" | "on[ mac ...]" in list order, MACs lower case; bad ones dropped
+	if (g(A, b "port-security", "") != "enabled") return "off"
+	s = "on"
+	for (i = 1; i <= 64; i++) {
+		if (!((b "port-security.mac." i) in A)) continue
+		m = tolower(A[b "port-security.mac." i])
+		if (m !~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/) {
+			if (report) out("bad", p, "port-security MAC " A[b "port-security.mac." i]); continue
+		}
+		s = s " " m
+	}
+	return s
+}
+function stpg(A, report,   v, pr) {	# "off" | "on <stp|rstp> <priority / 4096>"; no keys = the boot state (mstpd defaults)
+	v = g(A, "switch.stp.version", "rstp")
+	if (g(A, "switch.stp.status", "enabled") != "enabled" || v == "disabled") return "off"
+	if (v != "stp" && v != "rstp") { if (report) out("bad", 0, "STP version " v); v = "rstp" }
+	pr = g(A, "switch.stp.priority", "32768")
+	if (pr !~ /^[0-9]+$/ || pr % 4096 || pr + 0 > 61440) { if (report) out("bad", 0, "STP priority " pr); pr = 32768 }
+	return "on " v " " pr / 4096
+}
+function med(A, M,   k, a, v, p, s) {	# LLDP-MED voice policies " port:vid ...", port order
+	for (k in A) {
+		if (k !~ /^switch\.vlan\.[0-9]+\.port\.[0-9]+\.voice$/ || A[k] != "enabled") continue
+		split(k, a, "[.]"); v = g(A, "switch.vlan." a[3] ".id", "")
+		if (v ~ /^[0-9]+$/ && v + 0 >= 1 && v + 0 <= 4094 && g(A, "switch.port." a[5] ".lldpmed.opmode", "enabled") != "disabled") M[a[5] + 0] = v + 0
+	}
+	for (p = 1; p <= 64; p++) if (p in M) s = s " " p ":" M[p]
+	return s
+}
+function jumbo(A, report,   m) {	# MTU of the bridged ports: switch.mtu is the largest frame (header, one tag and FCS = 22)
+	if (g(A, "switch.jumboframes", "") != "enabled") return 1500
+	m = g(A, "switch.mtu", "9216")
+	if (m !~ /^[0-9]+$/ || m + 0 < 1522 || m + 0 > 9216) { if (report) out("bad", 0, "MTU " m); return 1500 }
+	return m - 22
+}
 function out(op, p, v) { print op "\t" p "\t" v }
 function chg(op, p, nv, ov) { if (nv != ov) out(op, p, nv) }
 /^#/ || index($0, "=") == 0 { next }
 {
 	k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1); gsub(/\t/, " ", v)
 	if (FILENAME == newf) { N[k] = v; if (k ~ /^switch\.port\.[0-9]+\./) { split(k, a, "[.]"); P[a[3] + 0] = 1 } }
-	else O[k] = v
+	else { O[k] = v; hadold = 1 }
 }
 END {
 	for (p = 1; p <= 64; p++) {
@@ -173,6 +294,20 @@ END {
 		chg("admin", p, g(N, b "status", "") == "disabled" ? "down" : "up", g(O, b "status", "") == "disabled" ? "down" : "up")
 		m = g(N, b "opmode", "switch")
 		if (m != "switch" && m != g(O, b "opmode", "switch")) out("skip", p, "switch.port.N.opmode=" m)
+		chg("storm", p, storm(N, b, p, 1), storm(O, b, p, 0))
+		x = psec(N, b, p, 1); y = psec(O, b, p, 0)
+		if (x != y) {	# on: entries first, then the limit; off: the limit goes first, then the entries
+			nn = split(x, NS, " "); no = split(y, OS, " ")
+			if (NS[1] == "off") out("ll", p, "off")
+			for (i = 2; i <= no; i++) { for (j = 2; j <= nn && NS[j] != OS[i]; j++) ; if (j > nn) out("fdb", p, "del " OS[i]) }
+			for (i = 2; i <= nn; i++) { for (j = 2; j <= no && OS[j] != NS[i]; j++) ; if (j > no) out("fdb", p, "add " NS[i]) }
+			if (NS[1] == "on" && OS[1] != "on") out("ll", p, "0 drop")
+		}
+		chg("fc", p, g(N, b "flowctrl", "") == "enabled" ? "on" : "off", g(O, b "flowctrl", "") == "enabled" ? "on" : "off")
+		for (k = 1; k <= 2; k++) {	# LLDP-MED off on one port, topology change traps: not offered (lldpd -M 4 on every port)
+			x = k == 1 ? "lldpmed.opmode" : "lldpmed.topology_notify"; y = k == 1 ? "disabled" : "enabled"
+			if (g(N, b x, "") == y && g(O, b x, "") != y) out("skip", p, "switch.port.N." x "=" y)
+		}
 	}
 	mem(N, NM); mem(O, OM)
 	n = 0; for (v in U) L[++n] = v + 0
@@ -185,17 +320,50 @@ END {
 		}
 	}
 	chg("vf", 0, filt(N), filt(O))
-	chg("dns", 0, servers(N, "resolv.nameserver", "ip", 4), servers(O, "resolv.nameserver", "ip", 4))
+	chg("dns", 0, dns(N), dns(O))
 	chg("ntp", 0, servers(N, "ntpclient", "server", 4), servers(O, "ntpclient", "server", 4))
 	chg("ssh", 0, keys(N, 1), keys(O, 0))
 	if ("users.status" in N) chg("users", 0, users(N), ("users.status" in O) ? users(O) : "")
+	chg("log", 0, logset(N), logset(O))
+	chg("host", 0, g(N, "resolv.host.1.name", ""), g(O, "resolv.host.1.name", ""))
+	chg("nc", 0, ncset(N), ncset(O))
+	chg("rb", 0, g(N, "system.resetbtn", "enabled"), g(O, "system.resetbtn", "enabled"))
+	chg("snmp", 0, snmpset(N), snmpset(O))
+	m = mgmt(N)	# the first apply after boot always: mgmt-net knows what is committed and does nothing for that
+	if (m != "" && (!hadold || m != mgmt(O))) out("mgmt", 0, m)
+	x = stpg(N, 1); y = stpg(O, 0)
+	if (x != y) out("stp", 0, x)
+	if (x != "off")	# a port setting goes again when STP comes back on: mstpd took the bridge afresh
+		for (p = 1; p <= 64; p++) {
+			if (!(p in P)) continue
+			nm = g(N, "switch.port." p ".stp.port_mode", "") == "disabled" ? "off" : "on"
+			om = g(O, "switch.port." p ".stp.port_mode", "") == "disabled" ? "off" : "on"
+			if (nm != om || (y == "off" && nm == "off")) out("stpport", p, nm)
+		}
+	chg("med", 0, med(N, MN), med(O, MO))
+	chg("mtu", 0, jumbo(N, 1), jumbo(O, 0))
+	x = y = ""
+	for (p = 1; p <= 64; p++) {
+		if (g(N, "switch.port." p ".keepalive", "") == "enabled") x = x (x == "" ? "" : " ") p
+		if (g(O, "switch.port." p ".keepalive", "") == "enabled") y = y (y == "" ? "" : " ") p
+	}
+	chg("ka", 0, x, y)
 	for (k in N) {
 		if (k ~ /^switch\.port\.[0-9]+\.(name|poe|autoneg|speed|duplex|status|opmode|pvid)$/ || k ~ /^(resolv\.(status|nameserver\.)|ntpclient\.|sshd\.auth\.key\.|users\.)/) continue
 		if (k == "sshd.auth.passwd") continue	# part of the users op
-		if (k ~ /^switch\.vlan\.[0-9]+\.(id|mode|status|port\.[0-9]+\.mode)$/) continue
+		if (k ~ /^(syslog\.|netconsole\.|(system|locale)\.timezone$|resolv\.host\.1\.name$|system\.resetbtn$)/) continue	# log, nc, host, rb
+		if (k ~ /^switch\.snmp\.(status|version|location|contact|community\.public\.name)$/) continue	# snmp
+		# mgmt, dns; the stock eth0 settings at their usual values = ge1 as it boots (promisc: the stock CPU port, not ge1)
+		if (k ~ /^(netconf\.1\.(ip|netmask)|dhcpc\.1\.status|resolv\.search)$/) continue
+		if (k ~ /^route\.1\.(ip|gateway|status|devname)$/ && g(N, "route.1.ip", "") == "0.0.0.0") continue
+		if (k ~ /^((netconf|route|dhcpc)\.status|netconf\.1\.(status|up))$/ && N[k] == "enabled") continue
+		if ((k ~ /^(netconf|dhcpc)\.1\.devname$/ && N[k] == "eth0") || (k == "netconf.1.autoip.status" && N[k] == "disabled") || k == "netconf.1.promisc") continue
+		if (k ~ /^switch\.vlan\.[0-9]+\.(id|mode|status|port\.[0-9]+\.(mode|voice))$/) continue
+		# storm, ll/fdb, fc, skip (LLDP-MED), stpport, ka; stp, mtu
+		if (k ~ /^switch\.port\.[0-9]+\.(stormctrl\.(status|type|bcast|mcast|ucast)|port-security(\.mac\.[0-9]+)?|flowctrl|lldpmed\.(opmode|topology_notify)|stp\.port_mode|keepalive)$/) continue
+		if (k ~ /^switch\.(stp\.(status|version|priority)|jumboframes|mtu)$/) continue
 		if (k ~ /^unifi\./ || k == "system.analytics.status") continue	# controller bookkeeping, nothing to apply
-		if ((k == "switch.managementvlan" && N[k] == "1") || (k == "switch.jumboframes" && N[k] == "disabled")) continue	# = boot state
-		if (k == "switch.mtu" && g(N, "switch.jumboframes", "") != "enabled") continue	# only used with jumbo frames
+		if (k == "switch.managementvlan" && N[k] == "1") continue	# = boot state
 		if ((k in O) && O[k] == N[k]) continue
 		s = k; while (gsub(/\.[0-9]+\./, ".N.", s)) ; sub(/\.[0-9]+$/, ".N", s); S[s] = 1
 	}
@@ -203,7 +371,7 @@ END {
 }' "$NEW" "$OLD")
 
 while IFS=$TAB read -r op p v; do
-	case $op in alias | link | admin | vlan)	# a port without a netdev (unit 1 taken out by S04us48-net): named once below, not a failure
+	case $op in alias | link | admin | vlan | storm | ll | fdb | fc | stpport)	# a port without a netdev (unit 1 taken out by S04us48-net): named once below, not a failure
 		[ -n "$DRY" ] || [ -e "$NET/$(port_if "$p")" ] || { case " $nodev " in *" $p "*) ;; *) nodev="$nodev $p" ;; esac; continue; } ;;
 	esac
 	case $op in
@@ -217,7 +385,53 @@ while IFS=$TAB read -r op p v; do
 			run ethtool -s "$(port_if "$p")" autoneg off speed "${v%/*}" duplex "${v#*/}" ;;
 		*) echo "cfg-apply: port $p: bad speed/duplex $v, not applied" >&2; fail=1 ;;
 		esac ;;
-	admin) run ip link set "$(port_if "$p")" "$v" ;;
+	admin)	# up again also ends a loop-protection error-disable (loopd)
+		run ip link set "$(port_if "$p")" "$v"
+		[ "$v" = up ] && run rm -f "$ERRDIS/$p" ;;
+	storm) wr "$NET/$(port_if "$p")/storm_ctl" "$v" ;;	# awk-made: numbers, "N%", or off
+	ll) bridged "$p" "port security" && wr "$NET/$i/learn_limit" "$v" ;;	# over the limit (0): not learned, dropped
+	fdb)	# v = "add|del mac" (MAC checked in awk); the bridge installs a static entry in the switch for every VLAN of the port
+		bridged "$p" "port security" || continue
+		set -- $v
+		if [ "$1" = add ]; then run bridge fdb add "$2" dev "$i" master static; else run bridge fdb del "$2" dev "$i" master; fi ;;
+	fc) i=$(port_if "$p")	# pause negotiated with the link partner; the driver has none on the SFP+ ports
+		case $i in
+		xe*) [ "$v" = off ] || echo "cfg-apply: not applied: port $p: flow control on an SFP+ port" >&2 ;;
+		*) run ethtool -A "$i" autoneg on rx "$v" tx "$v" ;;
+		esac ;;
+	stp)	# v = "off" | "on <stp|rstp> <priority / 4096>" (awk-made); on = user-space STP: the kernel asks /sbin/bridge-stp,
+		# which starts mstpd (RSTP); the port states it sets reach the switch through the bridge's switchdev offload
+		if [ "$v" = off ]; then wr "$NET/$BR/bridge/stp_state" 0; continue; fi
+		wr "$NET/$BR/bridge/stp_state" 1
+		set -- $v
+		mstp setforcevers "$BR" "$2"
+		mstp settreeprio "$BR" 0 "$3" ;;
+	stpport)	# off = no STP on the port: BPDUs neither sent nor taken, forwarding at once (edge)
+		bridged "$p" "the STP setting" || continue
+		if [ "$v" = off ]; then v=yes; else v=no; fi
+		mstp setportbpdufilter "$BR" "$i" $v
+		mstp setportadminedge "$BR" "$i" $v ;;
+	med)	# v = " port:vid ..." (awk-made): LLDP-MED voice policies; priority 5 and DSCP 46 (EF) are the usual voice values,
+		# the controller sends none. lldpd takes policies only at start (there is no command to remove one), so it restarts.
+		l=
+		for e in $v; do
+			l="$l${l:+
+}configure ports $(port_if "${e%:*}") med policy application voice tagged vlan ${e#*:} priority voice dscp 46"
+		done
+		if [ -n "$l" ]; then wr "$MEDCONF" "$l"; else run rm -f "$MEDCONF"; fi
+		if [ -n "$DRY" ]; then show killall lldpd; else
+			killall lldpd 2>/dev/null
+			for n in 1 2 3 4 5 6 7 8 9 10; do pidof lldpd > /dev/null 2>&1 || break; usleep 100000; done
+		fi
+		run "$LLDPD_START" ;;
+	mtu)	# v = MTU of the bridged ports (awk-made); br0 stays at 1500: the CPU path takes 2 KB frames, jumbo is switched in HW
+		for n in $(seq 1 64); do
+			i=$(port_if "$n")
+			[ -e "$NET/$i/brport" ] && run ip link set "$i" mtu "$v"
+		done
+		run ip link set "$BR" mtu 1500 ;;
+	ka) wr "$KAF" "$v" ;;	# loopd reads the list when it changes
+	bad) if [ "$p" = 0 ]; then echo "cfg-apply: bad $v, ignored" >&2; else echo "cfg-apply: port $p: bad $v, ignored" >&2; fi; fail=1 ;;
 	vlan)	# v = "vid flags": flags "-" = leave, else the bridge vlan add flags (none = tagged); awk-made, vid checked there
 		i=$(port_if "$p")
 		if [ ! -e "$NET/$i/brport" ]; then
@@ -228,14 +442,19 @@ while IFS=$TAB read -r op p v; do
 		vid=$1; shift
 		if [ "$1" = - ]; then run bridge vlan del dev "$i" vid "$vid"; else run bridge vlan add dev "$i" vid "$vid" "$@"; fi ;;
 	vf) wr "$NET/$BR/bridge/vlan_filtering" "$v" ;;
-	dns)
-		ok=
-		set -f	# controller data: no pathname expansion
-		for s in $v; do
+	dns)	# v = servers US search domains
+		ok= sd=
+		o=$IFS IFS=$US; set -f; set -- $v; IFS=$o	# controller data: no pathname expansion
+		for s in $1; do
 			case $s in *[!0-9A-Fa-f.:]*) echo "cfg-apply: bad nameserver $s, ignored" >&2 ;; *) ok="$ok $s" ;; esac
 		done
+		for s in $2; do
+			case $s in -* | *[!A-Za-z0-9.-]*) echo "cfg-apply: bad search domain $s, ignored" >&2 ;; *) sd="$sd $s" ;; esac
+		done
 		set +f
-		[ -n "$ok" ] && wr "$RESOLV" "$(printf 'nameserver %s\n' $ok)" ;;
+		# ponytail: no servers = the DHCP lease's resolv.conf stays, search domains with it
+		[ -n "$ok" ] && wr "$RESOLV" "$(printf 'nameserver %s\n' $ok)${sd:+
+search$sd}" ;;
 	ntp)	# restart ntpd with the new servers; none = stopped
 		ok=
 		set -f
@@ -264,6 +483,68 @@ while IFS=$TAB read -r op p v; do
 		if [ -n "$DRY" ]; then show users "$k"; else
 			printf '%s' "$k${k:+
 }" > "$UF.tmp" && mv "$UF.tmp" "$UF" && ${SSH_USERS:-ssh-users} || { echo "cfg-apply: cannot apply users" >&2; fail=1; }
+		fi ;;
+	log)	# v = "timezone server level", "-" = none (awk-made; the words are controller data, checked here)
+		set -f; set -- $v; set +f
+		tz=$1 rem=$2 lvl=$3
+		case $tz in -) tz= ;; *[!A-Za-z0-9.,:/+\<\>-]*) echo "cfg-apply: bad timezone $tz, ignored" >&2; tz= fail=1 ;; esac
+		case $rem in
+		-) rem= ;;
+		-* | *[!A-Za-z0-9.:-]* | *: | *:*[!0-9]*) echo "cfg-apply: bad syslog server $rem, ignored" >&2; rem= fail=1 ;;
+		esac
+		case $lvl in -) lvl= ;; [1-8]) ;; *) echo "cfg-apply: bad syslog level $lvl, ignored" >&2; lvl= fail=1 ;; esac
+		if [ -n "$tz" ]; then wr "$TZF" "$tz"; else run rm -f "$TZF"; fi
+		if [ -n "$DRY" ]; then show killall syslogd; else
+			killall syslogd 2>/dev/null
+			for i in 1 2 3 4 5 6 7 8 9 10; do pidof syslogd > /dev/null 2>&1 || break; usleep 100000; done	# its exit unlinks /dev/log
+		fi
+		# as rc.sh, plus -t: the clients stamp in UTC until they are restarted, syslogd stamps in the zone
+		run env TZ="${tz:-UTC0}" syslogd -L -t -O /tmp/messages -s 256 ${rem:+-R "$rem"} ${lvl:+-l "$lvl"} ;;
+	host)	# the device name: syslog, LLDP (lldpd reads it at each update) and the inform carry it
+		# ponytail: a name removed on the controller stays until reboot
+		case $v in
+		'') ;;
+		-* | *[!A-Za-z0-9-]*) echo "cfg-apply: bad hostname $v, ignored" >&2; fail=1 ;;
+		*) run hostname "$v" ;;
+		esac ;;
+	nc)	# v = "host port", "" = off: configfs target "unifi" on the port that routes to the host, to the next hop's MAC
+		# (none found: the kernel's default, broadcast). A target is changed by taking it away and making it again.
+		d=$NCF/unifi
+		if [ -d "$d" ]; then wr "$d/enabled" 0; run rmdir "$d"; fi
+		[ -z "$v" ] && continue
+		set -f; set -- $v; set +f
+		case $1 in '' | *[!0-9.]*) echo "cfg-apply: bad netconsole target $v, ignored" >&2; fail=1; continue ;; esac	# ponytail: IPv4 only
+		case $2 in '' | *[!0-9]*) echo "cfg-apply: bad netconsole target $v, ignored" >&2; fail=1; continue ;; esac
+		r=$(ip route get "$1" 2>/dev/null)	# "<host> [via <gateway>] dev <port> src <address> ..."
+		dev=$(echo "$r" | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+		nh=$(echo "$r" | sed -n 's/.* via \([^ ]*\).*/\1/p' | head -n 1)
+		[ -n "$dev" ] || { echo "cfg-apply: netconsole: no route to $1" >&2; fail=1; continue; }
+		nh=${nh:-$1}
+		[ -n "$DRY" ] || ping -c 1 -W 1 "$nh" > /dev/null 2>&1	# fills the neighbour table
+		mac=$(ip neigh show "$nh" dev "$dev" 2>/dev/null | sed -n 's/.* lladdr \([^ ]*\).*/\1/p')
+		run mkdir "$d"
+		wr "$d/dev_name" "$dev"
+		wr "$d/remote_ip" "$1"
+		wr "$d/remote_port" "$2"
+		[ -n "$mac" ] && wr "$d/remote_mac" "$mac"
+		wr "$d/enabled" 1 ;;
+	mgmt) set -f; run ${MGMT_NET:-mgmt-net} try $v; set +f ;;	# it checks the words and switches over in the background
+	rb) if [ "$v" = disabled ]; then wr "$RBOFF" disabled; else run rm -f "$RBOFF"; fi ;;
+	snmp)	# v = community US location US contact ("" = off; awk took out control characters): snmpd v1/v2c read-only
+		if [ -n "$DRY" ]; then show killall snmpd; else killall snmpd 2>/dev/null; fi
+		o=$IFS IFS=$US; set -f; set -- $v; set +f; IFS=$o
+		case $1 in	# one config word: no blanks, quotes or backslashes
+		'' | *[!A-Za-z0-9._@%+=:,/~-]*) [ -n "$1" ] && { echo "cfg-apply: bad SNMP community, snmpd not started" >&2; fail=1; }; set -- ;;
+		esac
+		if [ -n "$1" ]; then
+			wr "$SNMPCONF" "agentAddress udp:161
+rocommunity $1
+sysServices 2${2:+
+sysLocation $2}${3:+
+sysContact $3}"
+			run snmpd -C -c "$SNMPCONF" -Ls d -p /run/snmpd.pid
+		else
+			run rm -f "$SNMPCONF"
 		fi ;;
 	badkey) echo "cfg-apply: SSH key $p: bad type or value, ignored" >&2 ;;
 	baduser) echo "cfg-apply: user $p: bad name, password hash or shell, ignored" >&2 ;;
