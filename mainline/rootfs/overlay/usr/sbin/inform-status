@@ -12,6 +12,8 @@
 # switch_caps: report only what cfg-apply applies (docs/MCAD_INFORM_PROTOCOL.md 14); keep the two in step.
 # is_uplink: the port the default gateway is behind (route device, else its bridge FDB entry); lldp_table from lldpd
 # (S07us48-lldpd). local_port_name there is the port's name (inferred; stock ubnt_get_lldp_info not traced).
+# Link aggregation (cfg-apply bonds lag<N>): every member has lag_member, the lowest one aggregate_num_ports and
+# lacp_state (active = LACP distributing, actor state bit 0x20) plus the bond's clients and bridge port state.
 
 R=${R:-}
 CFG=${CFG:-/tmp/system.cfg.applied}
@@ -105,6 +107,22 @@ rd "$net/br0/bridge/priority" 32768; PRIO=$V
 MSB=$(mstpctl -f json showbridge br0 2>/dev/null)
 MSP=$(mstpctl -f json showportdetail br0 2>/dev/null)
 export MSB MSP
+# bonds: "bond port:active:speed ..." per line, for the lowest member's aggregate fields
+LAG=
+for d in "$net"/lag*/bonding; do
+	[ -r "$d/slaves" ] || continue
+	b=${d%/bonding}; b=${b##*/}; s=
+	rd "$d/slaves" ""
+	for i in $V; do
+		case $i in ge[0-9]* | xe[0-9]*) ;; *) continue ;; esac
+		rd "$net/$i/bonding_slave/ad_actor_oper_port_state" 0; a=$(( V >> 5 & 1 ))
+		rd "$net/$i/carrier" 0; sp=0; [ "$V" = 1 ] && { rd "$net/$i/speed" 0; sp=$V; }
+		s="$s ${i#??}:$a:$sp"
+	done
+	LAG="$LAG$b$s
+"
+done
+export LAG
 FC=" $(sed -n 's/^switch\.port\.\([0-9]*\)\.flowctrl=enabled$/\1/p' "$CFG" 2>/dev/null | tr '\n' ' ') "	# ports with flow control on
 
 # PoE chips by label: chip NN carries front ports 4(NN-1)+1..4(NN-1)+4 (bcm59111 bcm_front_port)
@@ -126,6 +144,7 @@ done
 		rd "$p/speed" 0; sp=$V; [ "$up" = 1 ] && [ "$sp" -gt 0 ] 2>/dev/null || sp=0
 		rd "$p/duplex" unknown; fd=$V
 		rd "$p/brport/state" ""; stp=$V
+		[ -z "$stp" ] && [ -e "$p/bonding_slave" ] && { rd "$p/master/brport/state" ""; stp=$V; }	# the bond's
 		cnt=
 		for k in rx_bytes rx_packets multicast rx_dropped rx_errors tx_bytes tx_packets tx_dropped tx_errors; do
 			rd "$p/statistics/$k" 0; cnt="$cnt	$V"
@@ -211,14 +230,26 @@ BEGIN {
 	# FDB lines (iproute2): mac dev PORT [vlan V] [used A/U] flags [master BR] [permanent|static]. Clients = learned or
 	# static entries of a bridge on a front port; out: our own addresses (permanent), port-only (self) and group MACs.
 	# ponytail: every entry is reported; stock caps per port (localoverride port_mac_max_entries) if payloads grow too big.
+	nl = split(ENVIRON["LAG"], LG, "\n")	# per bond: its ports (LM); the lowest reports the clients of the bond and lacp_state
+	for (j = 1; j <= nl; j++) {
+		k = split(LG[j], t, " "); lo = 0
+		for (x = 2; x <= k; x++) { split(t[x], u, ":"); LM[u[1] + 0] = 1; if (!lo || u[1] + 0 < lo) lo = u[1] + 0 }
+		if (!lo) continue
+		BM[t[1]] = lo; LN[lo] = k - 1; ls = ""
+		for (y = 1; y <= 64; y++) for (x = 2; x <= k; x++) {	# port order
+			split(t[x], u, ":"); if (u[1] + 0 != y) continue
+			ls = ls (ls != "" ? "," : "") "{\"member_port\":" y ",\"active\":" b(u[2] == 1) ",\"speed\":" (u[3] + 0) "}"
+		}
+		LS[lo] = ls
+	}
 	nf = split(ENVIRON["FDB"], F, "\n")
 	for (j = 1; j <= nf; j++) {
 		k = split(F[j], t, " "); dev = vid = age = ""; br = 0
 		for (x = 2; x < k; x++) if (t[x] == "dev") dev = t[x + 1]; else if (t[x] == "vlan") vid = t[x + 1]
 			else if (t[x] == "used") age = t[x + 1]; else if (t[x] == "master") br = 1
 		perm = t[k] == "permanent"; st = t[k] == "static"
-		if (!br || perm || dev !~ /^(ge|xe)[0-9]+$/ || t[1] !~ /^[0-9a-f][02468ace](:[0-9a-f][0-9a-f]){5}$/) continue
-		split(age, u, "/"); pi = substr(dev, 3) + 0
+		if (!br || perm || (dev !~ /^(ge|xe)[0-9]+$/ && !(dev in BM)) || t[1] !~ /^[0-9a-f][02468ace](:[0-9a-f][0-9a-f]){5}$/) continue
+		split(age, u, "/"); pi = (dev in BM) ? BM[dev] : substr(dev, 3) + 0
 		MT[pi] = MT[pi] (MC[pi]++ ? "," : "") "{\"mac\":" q(t[1]) ",\"static\":" b(st) ",\"age\":" (u[1] + 0) \
 		    (vid ~ /^[1-9][0-9]*$/ ? ",\"vlan\":" vid : "") "}"
 		tot++
@@ -236,6 +267,7 @@ clr != "" { if (clr == "all" || clr == $1) for (i = 1; i <= nc; i++) B[$1, CC[i]
 	    ",\"is_uplink\":" b(n == upl) ",\"stp_state\":" q(st) ",\"stp_pathcost\":" (!$5 ? 0 : (n in PC) ? PC[n] : $32 + 0) ",\"mac_table_count\":" (MC[n] + 0) ",\"mac_table\":[" MT[n] "]" \
 	    ",\"rx_bytes\":" $10 ",\"rx_packets\":" $11 ",\"rx_multicast\":" $12 ",\"rx_broadcast\":" $25 ",\"rx_dropped\":" $13 ",\"rx_errors\":" $14 \
 	    ",\"tx_bytes\":" $15 ",\"tx_packets\":" $16 ",\"tx_multicast\":" $26 ",\"tx_broadcast\":" $27 ",\"tx_dropped\":" $17 ",\"tx_errors\":" $18
+	if (n in LM) e = e ",\"lag_member\":true" ((n in LN) ? ",\"aggregate_num_ports\":" LN[n] ",\"lacp_state\":[" LS[n] "]" : "")
 	if ($19 == "1") {
 		v = $23 / 1000000; w = $24 / 1000; pw += w	# $19 PoE port, $20 enable, $21 state, $22 class, $23 uV, $24 mW
 		e = e ",\"port_poe\":true,\"poe_caps\":3,\"poe_mode\":" q(C[base "poe"] == "shutdown" ? "off" : "auto") ",\"poe_enable\":" b($20) \
@@ -276,9 +308,10 @@ END {
 	if (pw > 0) printf ",\"poe_power_used\":\"%.2f\"", pw	# as stock: a "%.2f" string, only when not 0
 	if (tot) printf ",\"total_mac_in_used\":%d", tot
 	printf ",\"has_fan\":true,\"fan_level\":%d,\"has_temperature\":true,\"general_temperature\":%d,\"overheating\":%s", fan, temp / 1000, b(temp >= 80000)
-	# feature_caps 0x100258: storm control 0x8, LLDP-MED 0x10, STP 0x40, port security 0x200, loop protection (keepalive)
-	# 0x100000, as cfg-apply applies them (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14.1 and 20)
-	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":1049176,\"vlan_caps\":6,\"max_mirror_sessions\":0,\"max_aggregate_sessions\":0}", power
+	# feature_caps 0x10037c: port isolation 0x4, storm control 0x8, LLDP-MED 0x10, egress rate limit 0x20, STP 0x40, IGMP
+	# snooping 0x100, port security 0x200, loop protection (keepalive) 0x100000; one mirror session (the driver: one destination per unit); 26 bonds (stock: ports / 2, at most 26); as
+	# cfg-apply applies them (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14.1, 20 and 21)
+	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":1049468,\"vlan_caps\":6,\"max_mirror_sessions\":1,\"max_aggregate_sessions\":26}", power
 	printf ",\"sys_stats\":{\"loadavg_1\":%s,\"loadavg_5\":%s,\"loadavg_15\":%s,\"mem_total\":%d,\"mem_used\":%d,\"mem_buffer\":%d}", q(L[1]), q(L[2]), q(L[3]), M[1], M[2], M[3]
 	printf ",\"system-stats\":{\"cpu\":%s,\"mem\":%s,\"uptime\":\"%d\"}", q(sprintf("%.1f", L[1] * 100 > 100 ? 100 : L[1] * 100)), q(sprintf("%.1f", M[1] ? M[2] * 100 / M[1] : 0)), up
 	printf ",\"if_table\":[{\"name\":\"eth0\",\"mac\":%s,\"ip\":%s,\"netmask\":%s,\"up\":true,\"speed\":1000,\"full_duplex\":true,\"num_port\":%d}]", q(mac), q(ip), q(mask(pfx)), np

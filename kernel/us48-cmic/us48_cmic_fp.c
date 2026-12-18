@@ -6,6 +6,7 @@
 #include <linux/etherdevice.h>
 #include <linux/module.h>
 #include <net/flow_offload.h>
+#include <net/pkt_cls.h>
 
 #include "us48_cmic.h"
 
@@ -67,6 +68,7 @@ static const u8 fp_sel[FP_SYS_SLICE + 1][3] = { { 1, 5, 0 }, { 1, 0, 0 }, { 1, 5
 struct fp_bind {
 	struct us48_port *p;
 	bool dead;
+	bool egress;			/* clsact egress block: matchall mirror only */
 };
 
 struct fp_rule {
@@ -514,6 +516,44 @@ static int fp_stats(struct fp_bind *b, struct flow_cls_offload *c)
 	return 0;
 }
 
+/*
+ * tc matchall with one "mirred egress mirror" action on the clsact ingress or egress of a port -> the ASIC's port
+ * mirroring of that direction to the other port (us48_mirror_set). The UniFi mirror session: cfg-apply.
+ */
+static int mirror_tc(struct fp_bind *b, struct tc_cls_matchall_offload *m)
+{
+	struct us48_port *p = b->p;
+	unsigned long *ck = &p->mir_cookie[b->egress];
+	const struct flow_action_entry *a = &m->rule->action.entries[0];
+	int ret;
+
+	switch (m->command) {
+	case TC_CLSMATCHALL_REPLACE:
+		if (m->common.chain_index || m->common.protocol != htons(ETH_P_ALL) ||
+		    !flow_offload_has_one_action(&m->rule->action) || a->id != FLOW_ACTION_MIRRED)
+			return fp_reject(m, "us48 mirror: matchall, all protocols, chain 0, one mirred mirror action");
+		if (!a->dev || !us48_is_port(a->dev) || a->dev == p->ndev)
+			return fp_reject(m, "us48 mirror: the destination must be another port of the switch");
+		if (*ck)
+			return fp_reject(m, "us48 mirror: one mirror filter per port and direction");
+		ret = us48_mirror_set(p, netdev_priv(a->dev), b->egress, true);
+		if (ret == -EXDEV)
+			return fp_reject(m, "us48 mirror: source and destination must be on the same switch unit");
+		if (ret == -EBUSY)
+			return fp_reject(m, "us48 mirror: the unit mirrors to another port already (one destination per unit)");
+		if (!ret)
+			*ck = m->cookie;
+		return ret;
+	case TC_CLSMATCHALL_DESTROY:
+		if (!*ck || *ck != m->cookie)
+			return -ENOENT;
+		*ck = 0;
+		return us48_mirror_set(p, NULL, b->egress, false);
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static int fp_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 {
 	struct flow_cls_offload *c = type_data;
@@ -522,7 +562,13 @@ static int fp_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 	struct fp_rule *r;
 	int ret;
 
-	if (type != TC_SETUP_CLSFLOWER)
+	if (type == TC_SETUP_CLSMATCHALL) {
+		mutex_lock(&fp_mutex);
+		ret = mirror_tc(b, type_data);
+		mutex_unlock(&fp_mutex);
+		return ret;
+	}
+	if (type != TC_SETUP_CLSFLOWER || b->egress)
 		return -EOPNOTSUPP;
 	if (c->common.chain_index)
 		return fp_reject(c, "us48 fp: chain 0 only");
@@ -566,17 +612,21 @@ static void fp_cb_release(void *cb_priv)
 
 	mutex_lock(&fp_mutex);
 	fp_flush(b->p->u, b, NULL);
+	if (b->p->mir_cookie[b->egress]) {	/* the block went without a DESTROY of its mirror filter */
+		b->p->mir_cookie[b->egress] = 0;
+		us48_mirror_set(b->p, NULL, b->egress, false);
+	}
 	mutex_unlock(&fp_mutex);
 	kfree(b);
 }
 
-/* clsact ingress block of one port (tc flower, nft netdev offload). */
+/* clsact ingress block of one port (tc flower, nft netdev offload, matchall mirror); egress: matchall mirror. */
 static int fp_setup_block(struct us48_port *p, struct flow_block_offload *f)
 {
 	struct flow_block_cb *cb;
 	struct fp_bind *b;
 
-	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS && f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS)
 		return -EOPNOTSUPP;
 	f->driver_block_list = &fp_cb_list;
 	switch (f->command) {
@@ -585,6 +635,7 @@ static int fp_setup_block(struct us48_port *p, struct flow_block_offload *f)
 		if (!b)
 			return -ENOMEM;
 		b->p = p;
+		b->egress = f->binder_type == FLOW_BLOCK_BINDER_TYPE_CLSACT_EGRESS;
 		cb = flow_block_cb_alloc(fp_cb, f->block, b, fp_cb_release);
 		if (IS_ERR(cb)) {
 			kfree(b);
@@ -617,6 +668,8 @@ int us48_setup_tc(struct net_device *nd, enum tc_setup_type type, void *type_dat
 		return us48_zc_setup_tc(nd, type, type_data);
 	case TC_SETUP_BLOCK:
 		return fp_setup_block(netdev_priv(nd), type_data);
+	case TC_SETUP_QDISC_TBF:
+		return us48_tbf_setup(netdev_priv(nd), type_data);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -632,6 +685,7 @@ void us48_fp_port_gone(struct us48_port *p)
 		if (((struct fp_bind *)cb->cb_priv)->p == p)
 			((struct fp_bind *)cb->cb_priv)->dead = true;
 	fp_flush(p->u, NULL, p);
+	us48_mirror_port_gone(p);
 	mutex_unlock(&fp_mutex);
 }
 

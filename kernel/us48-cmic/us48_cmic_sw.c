@@ -159,6 +159,10 @@ static bool sw_stacked;			/* stacking tables written on both units (us48_sw_stac
 #define MODPORT_MAP_IM(m)	(0x441c0000 + (m))	/* same, ingress-mirror copy */
 #define MODPORT_MAP_EM(m)	(0x44200000 + (m))	/* same, egress-mirror copy */
 #define MP_PARITY		7
+/* IPIPE, 1 w: EGRESS_MASK 0:30 = ports a frame from source {modid, port} must not leave by, EVEN_PARITY 30; index =
+ * modid * (PORT_ADDR_MAX 63 + 1) | port (SDK bcm/esw/port.c bcm_esw_port_egress_set; 4096 entries = 64 modules) */
+#define EGR_MASK(m, lp)		(0x44000000 + ((m) << 6 | (lp)))
+#define EM_PARITY		30
 #define HG_TRUNK_BITMAP(t)	(0x46006900 + ((t) << 8))	/* IPIPE: HIGIG_TRUNK_BITMAP 0:4 */
 #define HG_TRUNK_GROUP(t)	(0x46006b00 + ((t) << 8))	/* RTAG 0:3, PORT0..3 3:5 8:5 13:5 18:5 */
 #define HG_RTAG			3	/* stock trunk hash selector */
@@ -1398,6 +1402,155 @@ int us48_sw_stack_up(struct us48_cmic *u0, struct us48_cmic *u1)
 }
 EXPORT_SYMBOL_GPL(us48_sw_stack_up);
 
+/*
+ * IGMP/MLD snooping: the bridge snoops in software, the ASIC forwards. Each port of an offloaded bridge traps IGMP and
+ * MLD to the CPU without forwarding them itself (IGMP_MLD_PKT_CONTROL); the RX path hands them to the bridge unmarked
+ * (us48_cmic_core.c rx_snooped), so the bridge sends reports to the router ports and queries everywhere. A group the
+ * bridge learns (MDB, by MAC: 01:00:5e / 33:33 + the low group bits) = an L2X entry whose L2MC_PTR selects an L2MC
+ * port bitmap: the ports of the group, the multicast router ports, and the CPU when the bridge itself joined or is a
+ * router. Unknown groups are flooded (VLAN_PROFILE_TAB.L2_PFM 1, as the bridge with mcast_flood on). A bond in a group:
+ * all its ports (NONUCAST_TRUNK_BLOCK_MASK lets one send). ponytail: a bridge across both units keeps its groups in
+ * software (the ASIC floods them); IP groups with the same MAC share the entry (reference counts per port).
+ */
+#define IGMP_MLD_CTRL(lp)	(0x1c000500 | (lp))	/* IPIPE port register: per kind TO_CPU + FWD_ACTION (1 = drop) */
+#define IGMP_TRAP		(BIT(24) | 1 << 25 | BIT(21) | 1 << 22 | BIT(18) | 1 << 19 | BIT(15) | 1 << 16 | BIT(12) | 1 << 13)
+				/* IGMP report/leave 24/25:2, query 21/22:2, unknown 18/19:2; MLD report/done 15/16:2, query 12/13:2 */
+#define L2MC(i)			(0x24000000 + (i))	/* IPIPE, 2 w: PORT_BITMAP 8:30, VALID 38, EVEN_PARITY 39 */
+#define L2MC_ENTRIES		1024
+#define L2_L2MC_PTR		FLD(62, 10)
+
+struct us48_mdb {
+	struct list_head node;
+	u8 mac[ETH_ALEN];
+	u16 vid;			/* bridge VID, 0 on a VLAN-unaware bridge */
+	u16 idx;			/* L2MC entry */
+	u8 ref[32];			/* per lport, 0 = the CPU (host joins: one per bridge port the bridge sends it to) */
+};
+
+static u32 mdb_ports(struct us48_br *b, struct us48_mdb *m)
+{
+	u32 bm = b->mrouters | (b->br_mrouter ? BIT(0) : 0);
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(m->ref); i++)
+		if (m->ref[i])
+			bm |= BIT(i);
+	return bm;
+}
+
+static int l2mc_set(struct us48_cmic *u, int idx, u32 bm, bool valid)
+{
+	u32 e[2] = { };
+
+	ent_put(e, FLD(8, 30), bm);
+	ent_put(e, FLD(38, 1), valid);
+	parity(e, 2, 39);
+	return mwr(u, BLK_IPIPE, L2MC(idx), e, 2);
+}
+
+static int mdb_l2x(struct us48_cmic *u, struct us48_br *b, struct us48_mdb *m, bool add)
+{
+	u32 e[4] = { };
+
+	ent_put(e, L2_VLAN_ID, b->aware ? m->vid : b->vid);
+	ent_put(e, L2_MAC, ether_addr_to_u64(m->mac));
+	ent_put(e, L2_L2MC_PTR, m->idx);
+	ent_put(e, L2_STATIC, 1);
+	ent_put(e, L2_VALID, 1);
+	parity(e, 4, L2_PARITY);
+	return us48_sbus(u, add ? BCM_SCHAN_TABLE_INSERT : BCM_SCHAN_TABLE_DELETE, BLK_IPIPE, L2X, e, 4);
+}
+
+static void mdb_free(struct us48_cmic *u, struct us48_br *b, struct us48_mdb *m)
+{
+	mdb_l2x(u, b, m, false);
+	l2mc_set(u, m->idx, 0, false);
+	clear_bit(m->idx, u->l2mc_used);
+	list_del(&m->node);
+	kfree(m);
+}
+
+/* lport (0 = CPU) in/out of group {mac, vid}: the entry comes with its first port and goes with its last. */
+static int mdb_set(struct us48_cmic *u, struct us48_br *b, const u8 *mac, u16 vid, int lp, bool add)
+{
+	struct us48_mdb *m;
+	int i, ret;
+
+	list_for_each_entry(m, &b->mdbs, node)
+		if (m->vid == vid && ether_addr_equal(m->mac, mac))
+			goto found;
+	if (!add)
+		return 0;
+	i = find_next_zero_bit(u->l2mc_used, L2MC_ENTRIES, 1);	/* 0 stays unused: the pointer of a cleared entry */
+	if (i >= L2MC_ENTRIES)
+		return -ENOSPC;
+	m = kzalloc_obj(*m);
+	if (!m)
+		return -ENOMEM;
+	ether_addr_copy(m->mac, mac);
+	m->vid = vid;
+	m->idx = i;
+	m->ref[lp] = 1;
+	ret = l2mc_set(u, i, mdb_ports(b, m), true) ?: mdb_l2x(u, b, m, true);
+	if (ret) {
+		l2mc_set(u, i, 0, false);
+		kfree(m);
+		return ret;
+	}
+	set_bit(i, u->l2mc_used);
+	list_add(&m->node, &b->mdbs);
+	return 0;
+found:
+	if (add)
+		m->ref[lp]++;
+	else if (m->ref[lp])
+		m->ref[lp]--;
+	if (!memchr_inv(m->ref, 0, sizeof(m->ref))) {
+		mdb_free(u, b, m);
+		return 0;
+	}
+	return l2mc_set(u, m->idx, mdb_ports(b, m), true);
+}
+
+/* Router ports changed: every group's bitmap again. */
+static void mdb_sync(struct us48_cmic *u, struct us48_br *b)
+{
+	struct us48_mdb *m;
+
+	list_for_each_entry(m, &b->mdbs, node)
+		l2mc_set(u, m->idx, mdb_ports(b, m), true);
+}
+
+static void mdb_flush(struct us48_cmic *u, struct us48_br *b)
+{
+	struct us48_mdb *m, *t;
+
+	list_for_each_entry_safe(m, t, &b->mdbs, node)
+		mdb_free(u, b, m);
+	b->mrouters = 0;
+	b->br_mrouter = false;
+}
+
+/* VLAN mode change: the L2X keys follow (VID 0 of a VLAN-unaware bridge never matches in VLAN-aware mode). */
+static void mdbs_hw(struct us48_cmic *u, struct us48_br *b, bool on)
+{
+	struct us48_mdb *m;
+
+	list_for_each_entry(m, &b->mdbs, node)
+		mdb_l2x(u, b, m, on);
+}
+
+static int sw_mdb(struct us48_port *p, const void *ctx, const struct switchdev_obj *obj, bool add)
+{
+	const struct switchdev_obj_port_mdb *mdb = SWITCHDEV_OBJ_PORT_MDB(obj);
+	struct us48_br *b = p->br;
+
+	if ((ctx && ctx != p) || !b || b->hg || (b->aware ? !mdb->vid || mdb->vid >= VID_RSVD_MIN : mdb->vid > 1))
+		return -EOPNOTSUPP;
+	return mdb_set(p->u, b, mdb->addr, b->aware ? mdb->vid : 0,
+		       obj->id == SWITCHDEV_OBJ_ID_HOST_MDB ? 0 : p->cfg->lport, add);
+}
+
 static void br_release(struct us48_cmic *u, struct us48_br *b)
 {
 	struct us48_fdb *f, *t;
@@ -1408,6 +1561,7 @@ static void br_release(struct us48_cmic *u, struct us48_br *b)
 		list_del(&f->node);
 		kfree(f);
 	}
+	mdb_flush(u, b);
 	if (!b->aware) {
 		br_vlan_destroy(u, b);
 		l2_forget(u, b->vid, -1);
@@ -1528,7 +1682,10 @@ static int hw_join(struct us48_port *p, struct us48_br *b)
 {
 	struct us48_cmic *u = p->u;
 	int lp = p->cfg->lport;
+	int ret = reg_set(u, BLK_IPIPE, IGMP_MLD_CTRL(lp), IGMP_TRAP);	/* the bridge snoops (IGMP snooping above) */
 
+	if (ret)
+		return ret;
 	if (b->aware)
 		return aw_join(p, b);
 	return stg_port_set(u, b->stg, lp, stp_hw(p->stp)) ?: br_vlan_member(u, b, lp, true) ?:
@@ -1541,6 +1698,7 @@ static void hw_leave(struct us48_port *p, struct us48_br *b)
 	struct us48_cmic *u = p->u;
 	int lp = p->cfg->lport, ret;
 
+	reg_set(u, BLK_IPIPE, IGMP_MLD_CTRL(lp), 0);
 	if (b->aware) {
 		aw_leave(p, b);
 		return;
@@ -1568,6 +1726,7 @@ static int br_mode_set(struct us48_cmic *u, struct us48_br *b, bool aware)
 	hg_apply(u, b, false);
 	l2_unreport(u, b);
 	fdbs_hw(u, b, false);
+	mdbs_hw(u, b, false);
 	for (i = 0; i < u->nports; i++)
 		if (u->port[i] && u->port[i]->br == b)
 			hw_leave(u->port[i], b);
@@ -1584,6 +1743,7 @@ static int br_mode_set(struct us48_cmic *u, struct us48_br *b, bool aware)
 		WRITE_ONCE(q->rx_vid, rx_vid_br(q));
 	}
 	fdbs_hw(u, b, true);
+	mdbs_hw(u, b, true);
 	hg_sync(u, b);
 	dev_info(u->dev, "switchdev: %s: vlan_filtering %d -> %s%s\n", netdev_name(b->dev), aware,
 		 aware ? "ASIC VLAN per bridge VID" : "slot VLAN", ret ? ": FAILED" : "");
@@ -1662,6 +1822,15 @@ static int l2_modid_check(struct us48_port *p)
 	return 0;
 }
 
+static int sw_stp_set(struct us48_port *p, u8 state);
+static int isolation_sync(void);
+
+/* The bridge port of p: the bond while p is in one (link aggregation below), else p. */
+static struct net_device *brport(struct us48_port *p)
+{
+	return p->lag ? p->lag->dev : p->ndev;
+}
+
 static int sw_join(struct us48_port *p, struct net_device *br, struct netlink_ext_ack *extack)
 {
 	struct us48_cmic *u = p->u;
@@ -1691,10 +1860,20 @@ static int sw_join(struct us48_port *p, struct net_device *br, struct netlink_ex
 		goto err_hw;
 	WRITE_ONCE(p->rx_vid, rx_vid_br(p));
 	/* replays the port's VLANs (sw_obj_add) and FDB with ctx = p */
-	ret = switchdev_bridge_port_offload(p->ndev, p->ndev, p, &sw_atomic_nb, &sw_blocking_nb, false, extack);
+	ret = switchdev_bridge_port_offload(brport(p), p->ndev, p, &sw_atomic_nb, &sw_blocking_nb, false, extack);
 	if (ret) {
 		netdev_err(p->ndev, "switchdev: bridge port offload failed (%d)\n", ret);
 		goto err_hw;
+	}
+	if (p->lag) {	/* into a bond that is a bridge port already: the bridge sends nothing new, take the bond's state */
+		struct net_device *bp = p->lag->dev;
+
+		p->learning = br_port_flag_is_set(bp, BR_LEARNING);
+		p->isolated = br_port_flag_is_set(bp, BR_ISOLATED);
+		ret = port_tab(u, p->cfg->lport, hw_vid(p), hw_cml(p)) ?: sw_stp_set(p, br_port_get_stp_state(bp)) ?:
+		      (p->isolated ? isolation_sync() : 0);
+		if (ret)
+			netdev_warn(p->ndev, "switchdev: %s's bridge port state not applied (%d)\n", netdev_name(bp), ret);
 	}
 	if (b->aware)
 		netdev_info(p->ndev, "switchdev: offloaded to %s: VLAN-aware, ASIC VLAN = bridge VID, STG %u, learning %s\n",
@@ -1718,11 +1897,51 @@ err_hw:
 	return ret;
 }
 
+/*
+ * Port isolation (BR_ISOLATED): a frame from an isolated port never leaves by another isolated port. The ingress
+ * pipeline masks egress by the source {modid, port} (EGR_MASK), also for a frame that came over HiGig with the peer's
+ * source, so each unit holds the entries of the isolated ports of both units, masking its own isolated ports. Frames
+ * the CPU sends are steered to one port and are not masked. ponytail: all entries rewritten on each change (~52
+ * writes per unit); isolation set before the stack comes up reaches the peer at the next change.
+ */
+static int isolation_sync(void)
+{
+	int a, s, i, j, ret = 0;
+
+	for (a = 0; a < 2; a++) {	/* unit whose EGR_MASK is written */
+		struct us48_cmic *u = sw_units[a];
+		u32 iso = 0;
+
+		if (!u)
+			continue;
+		for (j = 0; j < u->nports; j++)
+			if (u->port[j] && u->port[j]->isolated)
+				iso |= BIT(u->port[j]->cfg->lport);
+		for (s = 0; s < 2; s++) {	/* unit of the source port */
+			struct us48_cmic *o = sw_units[s];
+
+			if (!o || (o != u && !sw_stacked))
+				continue;
+			for (i = 0; i < o->nports && !ret; i++) {
+				struct us48_port *q = o->port[i];
+				u32 e;
+
+				if (!q)
+					continue;
+				e = q->isolated ? iso & ~(o == u ? BIT(q->cfg->lport) : 0) : 0;
+				parity(&e, 1, EM_PARITY);
+				ret = mwr(u, BLK_IPIPE, EGR_MASK(o->l2_modid, q->cfg->lport), &e, 1);
+			}
+		}
+	}
+	return ret;
+}
+
 /* PRECHANGEUPPER (unlink): unoffload while the port is still a bridge port (net/dsa/port.c dsa_port_pre_bridge_leave). */
 static void sw_pre_leave(struct us48_port *p)
 {
 	if (p->br)
-		switchdev_bridge_port_unoffload(p->ndev, p, &sw_atomic_nb, &sw_blocking_nb);
+		switchdev_bridge_port_unoffload(brport(p), p, &sw_atomic_nb, &sw_blocking_nb);
 }
 
 static void sw_leave(struct us48_port *p)
@@ -1733,7 +1952,15 @@ static void sw_leave(struct us48_port *p)
 		return;
 	hw_leave(p, b);
 	b->members &= ~BIT(p->cfg->lport);
+	if (b->mrouters & BIT(p->cfg->lport)) {
+		b->mrouters &= ~BIT(p->cfg->lport);
+		mdb_sync(p->u, b);
+	}
 	p->br = NULL;
+	if (p->isolated) {	/* a new bridge port starts without the flag (net/bridge/br_if.c new_nbp) */
+		p->isolated = false;
+		isolation_sync();
+	}
 	WRITE_ONCE(p->rx_vid, p->vid);
 	fdb_drop_port(b, p->cfg->lport);
 	kfree(p->pv);
@@ -1796,14 +2023,15 @@ static int sw_stp_set(struct us48_port *p, u8 state)
 	return 0;
 }
 
-/* Only BR_LEARNING is offloaded: a flag change that differs from what the ASIC does (flood on, the rest off) is refused. */
+/* BR_LEARNING and BR_ISOLATED are offloaded: a change of another flag that differs from what the ASIC does (flood on,
+ * the rest off) is refused. */
 static int sw_pre_flags(const struct switchdev_brport_flags *f, struct netlink_ext_ack *extack)
 {
 	const unsigned long on = BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD;
-	unsigned long m = f->mask & ~BR_LEARNING;
+	unsigned long m = f->mask & ~(BR_LEARNING | BR_ISOLATED);
 
 	if ((m & on & ~f->val) || (m & ~on & f->val)) {
-		NL_SET_ERR_MSG_MOD(extack, "only the learning flag is offloaded (the ASIC always floods)");
+		NL_SET_ERR_MSG_MOD(extack, "only the learning and isolated flags are offloaded (the ASIC always floods)");
 		return -EINVAL;
 	}
 	return 0;
@@ -1824,6 +2052,7 @@ static int sw_attr_set(struct net_device *dev, const void *ctx, const struct swi
 		       struct netlink_ext_ack *extack)
 {
 	struct us48_port *p = netdev_priv(dev);
+	int ret;
 
 	if ((ctx && ctx != p) || !p->br)
 		return -EOPNOTSUPP;
@@ -1833,6 +2062,12 @@ static int sw_attr_set(struct net_device *dev, const void *ctx, const struct swi
 	case SWITCHDEV_ATTR_ID_PORT_PRE_BRIDGE_FLAGS:
 		return sw_pre_flags(&attr->u.brport_flags, extack);
 	case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
+		if (attr->u.brport_flags.mask & BR_ISOLATED) {
+			p->isolated = !!(attr->u.brport_flags.val & BR_ISOLATED);
+			ret = isolation_sync();
+			if (ret)
+				return ret;
+		}
 		if (!(attr->u.brport_flags.mask & BR_LEARNING))
 			return 0;
 		p->learning = !!(attr->u.brport_flags.val & BR_LEARNING);
@@ -1842,6 +2077,20 @@ static int sw_attr_set(struct net_device *dev, const void *ctx, const struct swi
 	case SWITCHDEV_ATTR_ID_BRIDGE_AGEING_TIME:
 		age_set(p->u, attr->u.ageing_time);
 		return 0;
+	case SWITCHDEV_ATTR_ID_PORT_MROUTER:
+		if (attr->u.mrouter == !!(p->br->mrouters & BIT(p->cfg->lport)))
+			return 0;
+		p->br->mrouters ^= BIT(p->cfg->lport);
+		mdb_sync(p->u, p->br);
+		return 0;
+	case SWITCHDEV_ATTR_ID_BRIDGE_MROUTER:
+		if (attr->u.mrouter == p->br->br_mrouter)
+			return 0;
+		p->br->br_mrouter = attr->u.mrouter;
+		mdb_sync(p->u, p->br);
+		return 0;
+	case SWITCHDEV_ATTR_ID_BRIDGE_MC_DISABLED:
+		return 0;		/* the bridge deletes its groups (MDB objects) itself */
 	case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
 		return sw_vlan_filtering(p, attr->u.vlan_filtering, extack);
 	case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
@@ -2076,8 +2325,10 @@ static int sw_obj_add(struct net_device *dev, const void *ctx, const struct swit
 	const struct switchdev_obj_port_vlan *v;
 	int ret;
 
+	if (obj->id == SWITCHDEV_OBJ_ID_PORT_MDB || obj->id == SWITCHDEV_OBJ_ID_HOST_MDB)
+		return sw_mdb(p, ctx, obj, true);
 	if (obj->id != SWITCHDEV_OBJ_ID_PORT_VLAN || (ctx && ctx != p) || !p->br)
-		return -EOPNOTSUPP;	/* MDB: the bridge keeps it in software */
+		return -EOPNOTSUPP;
 	v = SWITCHDEV_OBJ_PORT_VLAN(obj);
 	ret = sw_vlan_ok(v->vid, extack);
 	if (ret || !v->vid || netif_is_bridge_master(obj->orig_dev))
@@ -2090,6 +2341,8 @@ static int sw_obj_del(struct net_device *dev, const void *ctx, const struct swit
 	struct us48_port *p = netdev_priv(dev);
 	u16 vid;
 
+	if (obj->id == SWITCHDEV_OBJ_ID_PORT_MDB || obj->id == SWITCHDEV_OBJ_ID_HOST_MDB)
+		return sw_mdb(p, ctx, obj, false);
 	if (obj->id != SWITCHDEV_OBJ_ID_PORT_VLAN || (ctx && ctx != p) || !p->br)
 		return -EOPNOTSUPP;
 	vid = SWITCHDEV_OBJ_PORT_VLAN(obj)->vid;
@@ -2113,6 +2366,282 @@ static int sw_blocking_event(struct notifier_block *nb, unsigned long event, voi
 	return NOTIFY_DONE;
 }
 
+/*
+ * Link aggregation (LACP): a bond of ports of one unit = an ASIC trunk group (SDK bcm/esw/firebolt/trunk.c
+ * _bcm_xgs3_trunk_set). SOURCE_TRUNK_MAP marks each member as trunk tgid: the ASIC learns the bond's MACs on the trunk
+ * (L2X T/TGID) and never floods a frame back into the trunk it came from. TRUNK_GROUP spreads known unicast over the
+ * members LACP lets transmit (8 slots, RTAG 3 = hash of SA ^ DA, the SDK default); NONUCAST_TRUNK_BLOCK_MASK lets a
+ * flood out of one transmitting member per hash value. The bond is the bridge port: each member is offloaded with the
+ * bond as brport, and the bridge's attributes and VLANs reach the members through the switchdev helpers. Stacked, the
+ * other unit holds the trunk group and source map too (a frame from the trunk crosses HiGig with its trunk id).
+ * Only hash bonds (802.3ad, balance-xor) are taken: another mode would forward in software next to the ASIC.
+ * ponytail: a member LACP has not enabled still switches what it receives (the partner sends nothing there); MACs
+ * learned on the trunk are not reported to the bridge (frames from the CPU to them flood the bond); a static FDB entry
+ * on the bond is not offloaded (the ASIC learns the MAC).
+ */
+#define TRUNK_GROUP(t)		(0x44080000 + (t))	/* IPIPE, 4 w: PORTi 13i:6, MODULEi 13i+6:7 (i 0..7), RTAG 104:3 */
+#define TRUNK_BITMAP(t)		(0x440c0000 + (t))	/* IPIPE, 1 w: member ports 0:30 */
+#define TG_SLOTS		8
+#define TG_RTAG			3
+/* SOURCE_TRUNK_MAP_TABLE, IPIPE, 3 w, index as EGR_MASK: PORT_TYPE 0:2 (1 = trunk member), TGID 2:7, EVEN_PARITY 64 */
+#define STM(m, lp)		(0x08000000 + ((m) << 6 | (lp)))
+#define STM_PORT_TYPE		FLD(0, 2)
+#define STM_TGID		FLD(2, 7)
+#define STM_PARITY		64
+#define NUC_BLOCK(i)		(0x44240000 + (i))	/* NONUCAST_TRUNK_BLOCK_MASK, IPIPE, 1 w: BLOCK_MASK 0:30 */
+#define NUC_ENTRIES		64
+#define L2_TGID			FLD(62, 7)
+
+static struct us48_lag *sw_lags[US48_LAG_MAX];	/* by trunk id; rtnl */
+
+static struct us48_lag *lag_find(const struct net_device *dev)
+{
+	int t;
+
+	for (t = 0; t < US48_LAG_MAX; t++)
+		if (sw_lags[t] && sw_lags[t]->dev == dev)
+			return sw_lags[t];
+	return NULL;
+}
+
+static int lag_free_id(void)
+{
+	int t;
+
+	for (t = 0; t < US48_LAG_MAX; t++)
+		if (!sw_lags[t])
+			return t;
+	return -ENOSPC;
+}
+
+/* Units holding the trunk tables of unit u's bonds: u, and the peer while stacked. */
+static int lag_units(struct us48_cmic *u, struct us48_cmic **a)
+{
+	a[0] = u;
+	a[1] = sw_peer(u);
+	return a[1] ? 2 : 1;
+}
+
+static int stm_set(struct us48_port *p, int tgid)	/* tgid < 0: a plain port again */
+{
+	struct us48_cmic *a[2];
+	u32 a_stm = STM(p->u->l2_modid, p->cfg->lport), e[3];
+	int i, n = lag_units(p->u, a), ret = 0;
+
+	for (i = 0; i < n && !ret; i++) {
+		ret = mrd(a[i], BLK_IPIPE, a_stm, e, 3);
+		if (ret)
+			break;
+		ent_put(e, STM_PORT_TYPE, tgid >= 0);
+		ent_put(e, STM_TGID, max(tgid, 0));
+		parity(e, 3, STM_PARITY);
+		ret = mwr(a[i], BLK_IPIPE, a_stm, e, 3);
+	}
+	return ret;
+}
+
+/* Entry i blocks every member of unit u's bonds except, per bond, transmitting member (i mod 16) mod n (SDK
+ * _bcm_xgs3_trunk_block_mask); a bond without one is blocked whole. ponytail: all 64 entries rewritten per change. */
+static int nuc_sync(struct us48_cmic *u)
+{
+	int i, t, k, ret = 0;
+
+	for (i = 0; i < NUC_ENTRIES && !ret; i++) {
+		u32 m = 0, tx;
+
+		for (t = 0; t < US48_LAG_MAX; t++) {
+			struct us48_lag *l = sw_lags[t];
+
+			if (!l || l->u != u)
+				continue;
+			m |= l->members;
+			if (!l->tx)
+				continue;
+			for (tx = l->tx, k = (i & 15) % hweight32(l->tx); k; k--)
+				tx &= tx - 1;		/* drop the lowest k */
+			m &= ~BIT(__ffs(tx));
+		}
+		ret = mwr(u, BLK_IPIPE, NUC_BLOCK(i), &m, 1);
+	}
+	return ret;
+}
+
+static int lag_hw(struct us48_lag *l)
+{
+	struct us48_cmic *a[2];
+	u32 g[4] = { }, tx = l->tx;
+	u8 lp[TG_SLOTS];
+	int i, k = 0, n = lag_units(l->u, a), ret = 0;
+
+	for (; tx && k < TG_SLOTS; tx &= tx - 1)
+		lp[k++] = __ffs(tx);
+	for (i = 0; k && i < TG_SLOTS; i++) {	/* SDK: slot i = transmitting member i mod k */
+		ent_put(g, FLD(13 * i, 6), lp[i % k]);
+		ent_put(g, FLD(13 * i + 6, 7), l->u->l2_modid);
+	}
+	ent_put(g, FLD(104, 3), TG_RTAG);
+	for (i = 0; i < n && !ret; i++)
+		ret = mwr(a[i], BLK_IPIPE, TRUNK_GROUP(l->tgid), g, 4);
+	ret = ret ?: mwr(l->u, BLK_IPIPE, TRUNK_BITMAP(l->tgid), &l->members, 1) ?: nuc_sync(l->u);
+	if (ret)
+		netdev_err(l->dev, "lag: trunk %u tables not written (%d)\n", l->tgid, ret);
+	return ret;
+}
+
+static int lag_flush_one(struct us48_cmic *u, int idx, u32 *e, void *arg)
+{
+	struct us48_lag *l = arg;
+
+	if (ent_get(e, L2_T) && ent_get(e, L2_TGID) == l->tgid && !ent_get(e, L2_STATIC))
+		us48_sbus(u, BCM_SCHAN_TABLE_DELETE, BLK_IPIPE, L2X, e, 4);
+	return 0;
+}
+
+static int lag_can_join(struct us48_port *p, struct net_device *bond, const struct netdev_lag_upper_info *ui,
+			struct netlink_ext_ack *extack)
+{
+	struct us48_lag *l = lag_find(bond);
+	struct net_device *br = netdev_master_upper_dev_get(bond);
+
+	if (!switchdev)
+		return 0;
+	if (!ui || ui->tx_type != NETDEV_LAG_TX_TYPE_HASH) {
+		NL_SET_ERR_MSG_MOD(extack, "only hash bonds (802.3ad LACP, balance-xor) are offloaded");
+		return -EOPNOTSUPP;
+	}
+	if (l && l->u != p->u) {
+		NL_SET_ERR_MSG_MOD(extack, "the ports of a bond must be on one switch chip");
+		return -EXDEV;
+	}
+	if (l && hweight32(l->members) >= TG_SLOTS) {
+		NL_SET_ERR_MSG_MOD(extack, "at most 8 ports per bond");
+		return -EBUSY;
+	}
+	if (!l && lag_free_id() < 0) {
+		NL_SET_ERR_MSG_FMT_MOD(extack, "no free trunk group (%d in use)", US48_LAG_MAX);
+		return -ENOSPC;
+	}
+	return br && netif_is_bridge_master(br) ? sw_can_join(p, br, extack) : 0;
+}
+
+static void lag_leave(struct us48_port *p)
+{
+	struct us48_lag *l = p->lag;
+	struct us48_cmic *a[2];
+	int i, n;
+
+	if (!l)
+		return;
+	sw_leave(p);			/* the bond's bridge, if any; sw_pre_leave ran at PRECHANGEUPPER */
+	l->members &= ~BIT(p->cfg->lport);
+	l->tx &= ~BIT(p->cfg->lport);
+	p->lag = NULL;
+	stm_set(p, -1);
+	lag_hw(l);
+	netdev_info(p->ndev, "lag: left %s (trunk %u)\n", netdev_name(l->dev), l->tgid);
+	if (l->members)
+		return;
+	n = lag_units(l->u, a);
+	for (i = 0; i < n; i++)
+		l2x_walk(a[i], lag_flush_one, l);
+	sw_lags[l->tgid] = NULL;
+	kfree(l);
+}
+
+static int lag_join(struct us48_port *p, struct net_device *bond, struct netlink_ext_ack *extack)
+{
+	struct us48_lag *l = lag_find(bond);
+	struct net_device *br;
+	int ret;
+
+	if (!switchdev || p->lag)
+		return 0;
+	if (!l) {
+		ret = lag_free_id();
+		if (ret < 0)
+			return ret;
+		l = kzalloc_obj(*l);
+		if (!l)
+			return -ENOMEM;
+		l->dev = bond;
+		l->u = p->u;
+		l->tgid = ret;
+		sw_lags[ret] = l;
+	}
+	l->members |= BIT(p->cfg->lport);
+	p->lag = l;
+	ret = stm_set(p, l->tgid) ?: lag_hw(l);
+	if (!ret) {
+		netdev_info(p->ndev, "lag: in %s, trunk %u, members 0x%x\n", netdev_name(bond), l->tgid, l->members);
+		br = netdev_master_upper_dev_get(bond);
+		if (br && netif_is_bridge_master(br))
+			ret = sw_join(p, br, extack);
+	}
+	if (ret)
+		lag_leave(p);
+	return ret;
+}
+
+/* NETDEV_CHANGELOWERSTATE: LACP lets the member transmit (collecting/distributing) or not, or its link changed. */
+static void lag_lower_state(struct us48_port *p, const struct netdev_lag_lower_state_info *s)
+{
+	struct us48_lag *l = p->lag;
+	u32 b = BIT(p->cfg->lport), tx;
+
+	if (!l || !s)
+		return;
+	tx = s->link_up && s->tx_enabled ? l->tx | b : l->tx & ~b;
+	if (tx == l->tx)
+		return;
+	l->tx = tx;
+	lag_hw(l);
+	netdev_info(p->ndev, "lag: %s %s (trunk %u transmits on 0x%x)\n", tx & b ? "transmits in" : "stopped in",
+		    netdev_name(l->dev), l->tgid, tx);
+}
+
+/* A us48 port into/out of a bond. */
+static int lag_upper(struct us48_port *p, unsigned long event, struct netdev_notifier_changeupper_info *info)
+{
+	if (event == NETDEV_PRECHANGEUPPER) {
+		if (info->linking)
+			return lag_can_join(p, info->upper_dev, info->upper_info, info->info.extack);
+		sw_pre_leave(p);
+		return 0;
+	}
+	if (info->linking)
+		return lag_join(p, info->upper_dev, info->info.extack);
+	lag_leave(p);
+	return 0;
+}
+
+/* A bond of us48 ports into/out of a bridge: each offloaded member joins/leaves with the bond as bridge port. */
+static int lag_bridge(struct net_device *bond, unsigned long event, struct netdev_notifier_changeupper_info *info)
+{
+	struct net_device *lower;
+	struct list_head *iter;
+	int ret = 0;
+
+	netdev_for_each_lower_dev(bond, lower, iter) {
+		struct us48_port *p = us48_is_port(lower) ? netdev_priv(lower) : NULL;
+
+		if (!p || p->lag == NULL)
+			continue;
+		if (event == NETDEV_PRECHANGEUPPER) {
+			if (info->linking)
+				ret = sw_can_join(p, info->upper_dev, info->info.extack);
+			else
+				sw_pre_leave(p);
+		} else if (info->linking) {
+			ret = sw_join(p, info->upper_dev, info->info.extack);
+		} else {
+			sw_leave(p);
+		}
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static int sw_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
@@ -2123,8 +2652,17 @@ static int sw_netdev_event(struct notifier_block *nb, unsigned long event, void 
 		us48_fp_port_gone(netdev_priv(dev));
 		return NOTIFY_DONE;
 	}
-	if ((event != NETDEV_PRECHANGEUPPER && event != NETDEV_CHANGEUPPER) || !us48_is_port(dev) ||
-	    !netif_is_bridge_master(info->upper_dev))
+	if (event == NETDEV_CHANGELOWERSTATE && us48_is_port(dev)) {
+		lag_lower_state(netdev_priv(dev), ((struct netdev_notifier_changelowerstate_info *)ptr)->lower_state_info);
+		return NOTIFY_DONE;
+	}
+	if (event != NETDEV_PRECHANGEUPPER && event != NETDEV_CHANGEUPPER)
+		return NOTIFY_DONE;
+	if (us48_is_port(dev) && netif_is_lag_master(info->upper_dev))
+		return notifier_from_errno(lag_upper(netdev_priv(dev), event, info));
+	if (netif_is_lag_master(dev) && netif_is_bridge_master(info->upper_dev))
+		return notifier_from_errno(lag_bridge(dev, event, info));
+	if (!us48_is_port(dev) || !netif_is_bridge_master(info->upper_dev))
 		return NOTIFY_DONE;
 	p = netdev_priv(dev);
 	if (event == NETDEV_PRECHANGEUPPER) {
@@ -2223,6 +2761,7 @@ void us48_sw_unit_init(struct us48_cmic *u)
 		u->br[i].vid = SW_VID_BASE + i;
 		u->br[i].stg = SW_STG_BASE + i;
 		INIT_LIST_HEAD(&u->br[i].fdbs);
+		INIT_LIST_HEAD(&u->br[i].mdbs);
 	}
 	INIT_DELAYED_WORK(&u->l2mod, l2mod_fn);
 	INIT_WORK(&u->vflush_work, vflush_fn);
@@ -2282,4 +2821,87 @@ void us48_sw_exit(void)
 	unregister_switchdev_blocking_notifier(&sw_blocking_nb);
 	unregister_switchdev_notifier(&sw_atomic_nb);
 	destroy_workqueue(sw_wq);		/* drains queued FDB work */
+}
+
+/*
+ * Port mirroring: one destination per unit (MTP slot 0, as stock's one session), any number of source ports per
+ * direction, source and destination on the same unit. Ingress: PORT_TAB.MIRROR of the source; egress: the source's
+ * bit in every ingress port's EMIRROR_CONTROL; M_ENABLE in every ingress port's MIRROR_CONTROL while anything is
+ * mirrored (SDK bcm/esw/mirror.c _bcm_fbx_mtp_init, _bcm_xgs3_mirror_{ingress,egress}_mtp_install,
+ * _bcm_xgs3_mirror_enable_set). ponytail: no mirroring across the HiGig stack (MODPORT_MAP_IM/EM, IMIRROR_CONTROL).
+ */
+#define IM_MTP_INDEX(i)		(0x442c0000 + (i))	/* IPIPE, 1 w: PORT_NUM 0:6, MODULE_ID 6:7 */
+#define EM_MTP_INDEX(i)		(0x44300000 + (i))	/* same layout */
+#define EGR_IM_MTP_INDEX(i)	(0x14240000 + (i))	/* EPIPE, 1 w: MTP_DST_MODID 0:7, MTP_DST_PORT 7:6; 8 per slot */
+#define EGR_EM_MTP_INDEX(i)	(0x14280000 + (i))
+#define MIRROR_CONTROL(lp)	(0x44000600 | (lp))	/* IPIPE port reg: M_ENABLE 0, IM/EM/NON_UC_EM_MTP_INDEX 1:2 3:2 5:2 */
+#define EMIRROR_CONTROL(lp)	(0x44000800 | (lp))	/* IPIPE port reg, 64 bit: BITMAP 0:30 = egress ports mirrored */
+#define MC_M_ENABLE		FLD(0, 1)
+#define PT_MIRROR		FLD(6, 1)
+
+int us48_mirror_set(struct us48_port *src, struct us48_port *to, bool egress, bool on)
+{
+	struct us48_cmic *u = src->u;
+	u32 *set = egress ? &u->mir_out : &u->mir_in, old = *set, bit = BIT(src->cfg->lport), e[8], m, w[2];
+	int i, lp, ret = 0;
+
+	if (on && to->u != u)
+		return -EXDEV;
+	if (on && u->mir_to && u->mir_to != to)
+		return -EBUSY;
+	if (on && !u->mir_to) {	/* MTP slot 0 -> to, both directions */
+		m = u->l2_modid << 6 | to->cfg->lport;
+		ret = mwr(u, BLK_IPIPE, IM_MTP_INDEX(0), &m, 1) ?: mwr(u, BLK_IPIPE, EM_MTP_INDEX(0), &m, 1);
+		m = u->l2_modid | to->cfg->lport << 7;
+		for (i = 0; i < 8 && !ret; i++)
+			ret = mwr(u, BLK_EPIPE, EGR_IM_MTP_INDEX(i), &m, 1) ?: mwr(u, BLK_EPIPE, EGR_EM_MTP_INDEX(i), &m, 1);
+		if (ret)
+			return ret;
+		u->mir_to = to;
+	}
+	*set = on ? old | bit : old & ~bit;
+	if (!egress) {
+		ret = mrd(u, BLK_IPIPE, PORT_TAB(src->cfg->lport), e, 8);
+		if (!ret) {
+			ent_put(e, PT_MIRROR, on);
+			ret = mwr(u, BLK_IPIPE, PORT_TAB(src->cfg->lport), e, 8);
+		}
+	}
+	for (lp = 0; lp < 30 && !ret; lp++) {	/* CPU, front ports, HiGig 28/29 */
+		if (lp && lp < 28 && !sw_port(u, lp))
+			continue;
+		ret = reg_rmw(u, BLK_IPIPE, MIRROR_CONTROL(lp), MC_M_ENABLE, !!(u->mir_in | u->mir_out));
+		if (egress && !ret) {
+			w[0] = u->mir_out;
+			w[1] = 0;
+			ret = bcm_cmic_reg_write(&u->cu, BLK_IPIPE, EMIRROR_CONTROL(lp), w, 2);
+		}
+	}
+	if (ret)
+		*set = old;
+	if (!(u->mir_in | u->mir_out))
+		u->mir_to = NULL;
+	if (!ret)
+		netdev_info(src->ndev, "mirror: %s %s -> %s\n", egress ? "egress" : "ingress", on ? "on" : "off",
+			    u->mir_to ? netdev_name(u->mir_to->ndev) : "-");
+	return ret;
+}
+
+/* NETDEV_UNREGISTER (fp_mutex held): the port stops being a mirror source; as destination, mirroring of its unit ends. */
+void us48_mirror_port_gone(struct us48_port *p)
+{
+	struct us48_cmic *u = p->u;
+	int d, i;
+
+	for (d = 0; d < 2; d++)
+		if (p->mir_cookie[d]) {
+			p->mir_cookie[d] = 0;
+			us48_mirror_set(p, NULL, d, false);
+		}
+	if (u->mir_to != p)
+		return;
+	for (i = 0; i < u->nports; i++)
+		for (d = 0; d < 2 && u->port[i]; d++)
+			if (u->port[i]->mir_cookie[d])
+				us48_mirror_set(u->port[i], NULL, d, false);	/* cookie kept: the tc filter still exists */
 }

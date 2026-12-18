@@ -26,6 +26,8 @@
 #include <linux/platform_device.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
+#include <linux/icmpv6.h>
+#include <net/ipv6.h>
 #include <linux/workqueue.h>
 
 #include "us48_cmic.h"
@@ -1166,6 +1168,29 @@ static bool rx_skip_holes(struct us48_cmic *u)
 }
 
 /* One received DCB -> skb on the port it came from: drop the 4 CRC bytes and our VLAN tag if present. */
+/*
+ * IGMP or MLD (an ICMPv6 listener query/report/done after a hop-by-hop header): trapped to the CPU only
+ * (IGMP_MLD_PKT_CONTROL, us48_cmic_sw.c "IGMP/MLD snooping"), so the bridge forwards it. d = after the Ethernet
+ * header, proto = its EtherType; one 802.1Q tag is looked through.
+ */
+static bool rx_snooped(const u8 *d, int len, __be16 proto)
+{
+	int h;
+
+	if (proto == htons(ETH_P_8021Q) && len >= 4) {
+		proto = get_unaligned((const __be16 *)(d + 2));
+		d += 4;
+		len -= 4;
+	}
+	if (proto == htons(ETH_P_IP))
+		return len >= 20 && d[9] == IPPROTO_IGMP;
+	if (proto != htons(ETH_P_IPV6) || len < 48 || d[6] != NEXTHDR_HOP || d[40] != IPPROTO_ICMPV6)
+		return false;
+	h = 40 + (d[41] + 1) * 8;	/* ICMPv6 type */
+	return len > h && (d[h] == ICMPV6_MGM_QUERY || d[h] == ICMPV6_MGM_REPORT || d[h] == ICMPV6_MGM_REDUCTION ||
+			   d[h] == ICMPV6_MLD2_REPORT);
+}
+
 static void rx_one(struct us48_cmic *u, int i)
 {
 	u32 w15 = le32_to_cpu(u->rx_dcb[16 * i + 15]);
@@ -1212,7 +1237,7 @@ static void rx_one(struct us48_cmic *u, int i)
 #if IS_ENABLED(CONFIG_NET_SWITCHDEV)
 	/* Offloaded bridge port: the ASIC already flooded/forwarded it to the unit's other members (docs/switchdev.md). */
 	if (READ_ONCE(p->br))
-		skb->offload_fwd_mark = 1;
+		skb->offload_fwd_mark = !rx_snooped(skb->data, skb->len, skb->protocol);
 #endif
 	nd->stats.rx_packets++;
 	nd->stats.rx_bytes += skb->len;
@@ -2035,6 +2060,7 @@ int us48_probe_common(struct device *dev, struct device *dma_dev, void __iomem *
 		nd->watchdog_timeo = HZ;	/* one frame completes in us; 1 s = stuck, logged + aborted */
 		nd->min_mtu = ETH_MIN_MTU;
 		nd->max_mtu = JUMBO_FRAME - FRAME_OVERHEAD;	/* us48_change_mtu */
+		nd->features |= NETIF_F_HW_TC;	/* fixed on: qdisc offload (tbf) asks tc_can_offload(); filter blocks bind anyway */
 		/* Fixed locally administered MACs: one L2 entry per port, no growth across loads. */
 		eth_hw_addr_set(nd, (const u8[ETH_ALEN]){ US48_MAC_PREFIX, p->cfg->front });
 		strscpy(nd->name, p->cfg->name, IFNAMSIZ);

@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
+#include <net/pkt_cls.h>
 
 #include "us48_cmic.h"
 #include "bcm_cmic.h"
@@ -228,3 +229,47 @@ struct attribute *us48_storm_attrs[] = {
 	&dev_attr_storm_meters.attr,
 	NULL
 };
+
+/*
+ * Egress rate limit: tc tbf as the root qdisc of a port -> the port's MMU egress meter (EGRMETERINGCONFIG: REFRESH
+ * 12:18 in 64 kbit/s steps, THD_SEL 0:12 = bucket in 4 KB steps, linear: MISCCONFIG has no ITU_MODE_SEL; its
+ * METERING_CLK_EN is on after init). SDK bcm/esw/firebolt/port.c bcm_fb_port_rate_egress_set, firebolt/meter.c
+ * _bcm_xgs_kbits_to_bucket_encoding at granularity 3. Board test 2026-12-18 (raw writes): 10 Mbit/s on ge17 let
+ * ~12 Mbit of 1514-byte frames through in 1 s, bucket and queue included; off: 315 Mbit/s.
+ */
+#define BLK_MMU			12
+#define EGR_METER_CFG(lp)	(0x15600 | (lp))
+#define EGR_METER_BUCKET(lp)	(0x15700 | (lp))
+#define EGR_METER_MAX_REFRESH	0x3ffff
+#define EGR_METER_MAX_BUCKET	0xfff
+
+static int egr_meter(struct us48_port *p, u64 bytes_ps, u32 burst)
+{
+	u32 lp = p->cfg->lport, v = 0;
+	int ret = us48_sbus(p->u, BCM_SCHAN_WRITE_REG, BLK_MMU, EGR_METER_CFG(lp), &v, 1) ?:
+		  us48_sbus(p->u, BCM_SCHAN_WRITE_REG, BLK_MMU, EGR_METER_BUCKET(lp), &v, 1);
+
+	if (ret || !bytes_ps)
+		return ret;
+	v = clamp_t(u64, DIV_ROUND_UP_ULL(bytes_ps * 8, 64000), 1, EGR_METER_MAX_REFRESH) << 12 |
+	    clamp_t(u32, DIV_ROUND_UP(burst, 4096), 1, EGR_METER_MAX_BUCKET);
+	ret = us48_sbus(p->u, BCM_SCHAN_WRITE_REG, BLK_MMU, EGR_METER_CFG(lp), &v, 1);
+	if (!ret)
+		netdev_info(p->ndev, "egress meter: %llu kbit/s, burst %u B (EGRMETERINGCONFIG 0x%05x)\n",
+			    div_u64(bytes_ps * 8, 1000), burst, v);
+	return ret;
+}
+
+int us48_tbf_setup(struct us48_port *p, struct tc_tbf_qopt_offload *q)
+{
+	if (q->parent != TC_H_ROOT)
+		return -EOPNOTSUPP;
+	switch (q->command) {
+	case TC_TBF_REPLACE:
+		return egr_meter(p, q->replace_params.rate.rate_bytes_ps, q->replace_params.max_size);
+	case TC_TBF_DESTROY:
+		return egr_meter(p, 0, 0);
+	default:
+		return -EOPNOTSUPP;
+	}
+}

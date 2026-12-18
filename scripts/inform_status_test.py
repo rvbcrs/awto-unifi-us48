@@ -41,18 +41,24 @@ def main():
 
     for p in range(1, 27):
         d = r / f"sys/class/net/{'ge' if p <= 24 else 'xe'}{p}"
-        up = p in (1, 5, 25)
+        up = p in (1, 5, 11, 12, 25)
         w(d / "flags", "0x1003\n" if p != 2 else "0x1002\n")
         w(d / "carrier", f"{int(up)}\n")
-        w(d / "speed", {1: "1000\n", 5: "100\n", 25: "1000\n"}.get(p, "-1\n"))
+        w(d / "speed", {1: "1000\n", 5: "100\n", 11: "1000\n", 12: "1000\n", 25: "1000\n"}.get(p, "-1\n"))
         w(d / "duplex", "full\n" if up else "unknown\n")
         w(d / "ifalias", {1: "Port 1\n", 3: 'te"st\\x\n'}.get(p, "\n"))
         for k in ("rx_bytes", "rx_packets", "multicast", "rx_dropped", "rx_errors", "tx_bytes", "tx_packets", "tx_dropped", "tx_errors"):
             w(d / "statistics" / k, f"{p * 100}\n")
-        if p > 1:
+        if p > 1 and p not in (11, 12):  # 11 and 12: bond lag1 is their bridge port
             w(d / "brport/state", "3\n" if up else "4\n" if p == 6 else "0\n")
             w(d / "brport/path_cost", "4\n")
     w(r / "sys/class/net/ge7/mtu", "9194\n")  # jumbo frames on (cfg-apply)
+    # link aggregation: bond lag1 = ports 11 + 12, LACP distributing on 11 only (actor state 0x3f / 0x47)
+    w(r / "sys/class/net/lag1/bonding/slaves", "ge12 ge11\n"), w(r / "sys/class/net/lag1/brport/state", "3\n")
+    w(r / "sys/class/net/ge11/bonding_slave/ad_actor_oper_port_state", "63\n")
+    w(r / "sys/class/net/ge12/bonding_slave/ad_actor_oper_port_state", "71\n")
+    for p in (11, 12):
+        (r / f"sys/class/net/ge{p}/master").symlink_to("../lag1")
     w(r / "run/errdisable/9", "loop: own keepalive from port 9\n")  # loopd took the port down
     w(r / "sys/class/net/br0/bridge/priority", "32768\n")
     for chip in range(1, 7):
@@ -82,7 +88,7 @@ def main():
       "'02:75:73:34:38:05 dev ge5 used 0/0 master br0 permanent' '01:00:5e:00:00:fb dev ge5 used 3/3 master br0 ' "
       "'aa:bb:cc:00:00:09 dev ge7 self ' 'aa:bb:cc:00:00:07 dev ge7 used 0/0 master br0 static' "
       "'aa:bb:cc:00:00:08 dev ge7 vlan 20 used 250/300 extern_learn master br0 offload' "
-      "'aa:bb:cc:00:00:0a dev br0 used 1/1 master br0 '\n")
+      "'aa:bb:cc:00:00:0a dev br0 used 1/1 master br0 ' 'aa:bb:cc:00:00:0b dev lag1 vlan 1 used 5/9 master br0 '\n")
     w(shim / "lldpcli", "#!/bin/sh\ncat <<'E'\nlldp.ge5.via=LLDP\nlldp.ge5.rid=1\nlldp.ge5.chassis.mac=74:83:c2:00:00:01\n"
       "lldp.ge5.chassis.name=gw\nlldp.ge5.chassis.mgmt-ip=192.168.1.1\nlldp.ge5.port.ifname=eth1\nlldp.ge5.port.descr=LAN\n"
       "lldp.ge5.via=LLDP\nlldp.ge5.chassis.local=ph\"one\nlldp.ge5.port.mac=00:11:22:33:44:55\nlldp.br0.via=LLDP\n"
@@ -112,7 +118,8 @@ def main():
     for k, v in exp.items():
         assert j[k] == v, (k, j[k], v)
     # storm control 0x8, LLDP-MED 0x10, STP 0x40, port security 0x200, loop protection (keepalive) 0x100000
-    assert j["switch_caps"]["feature_caps"] == 0x100258 and j["switch_caps"]["vlan_caps"] == 6, j["switch_caps"]
+    assert j["switch_caps"]["feature_caps"] == 0x10037c and j["switch_caps"]["vlan_caps"] == 6, j["switch_caps"]
+    assert j["switch_caps"]["max_mirror_sessions"] == 1 and j["switch_caps"]["max_aggregate_sessions"] == 26, j["switch_caps"]
     assert not {"default", "state", "locating", "inform_url", "inform_ip", "cfgversion"} & set(j), "informd adds these"
     assert j["sys_stats"]["mem_total"] == 250000 * 1024 and j["sys_stats"]["loadavg_1"] == "0.42"
     pt = {p["port_idx"]: p for p in j["port_table"]}
@@ -138,7 +145,13 @@ def main():
     assert pt[7]["mac_table"] == [dict(mac="aa:bb:cc:00:00:07", static=True, age=0),
                                   dict(mac="aa:bb:cc:00:00:08", static=False, age=250, vlan=20)], pt[7]["mac_table"]
     assert (pt[5]["mac_table_count"], pt[7]["mac_table_count"], pt[1]["mac_table_count"], pt[1]["mac_table"]) == (1, 2, 0, [])
-    assert j["total_mac_in_used"] == 3
+    assert j["total_mac_in_used"] == 4
+    # the bond's lowest port reports the aggregate (stock: aggregate_num_ports, lacp_state), and the bond's clients
+    assert (pt[11]["lag_member"], pt[11]["aggregate_num_ports"], pt[12]["lag_member"]) == (True, 2, True), (pt[11], pt[12])
+    assert pt[11]["lacp_state"] == [dict(member_port=11, active=True, speed=1000), dict(member_port=12, active=False, speed=1000)]
+    assert "aggregate_num_ports" not in pt[12] and "lag_member" not in pt[10]
+    assert pt[11]["mac_table"] == [dict(mac="aa:bb:cc:00:00:0b", static=False, age=5, vlan=1)] and pt[12]["mac_table"] == []
+    assert (pt[11]["stp_state"], pt[12]["stp_state"]) == ("forwarding", "forwarding"), "the bond's bridge port state"
     # broadcast/multicast from the MAC counters (ethtool -S), the rest from stats64; path cost from the bridge port
     assert (p1["rx_multicast"], p1["rx_broadcast"], p1["tx_multicast"], p1["tx_broadcast"]) == (100, 11, 22, 33), p1
     assert (pt[3]["rx_broadcast"], pt[3]["tx_multicast"], pt[3]["tx_broadcast"]) == (0, 0, 0)

@@ -88,6 +88,18 @@ struct us48_br {
 	u32 members;			/* logical port bitmap */
 	bool hg;			/* HiGig 28/29 in the bridge VLAN(s) + STG: the bridge spans both units (stage 2) */
 	struct list_head fdbs;		/* static/local FDB entries (struct us48_fdb), all VIDs; rtnl */
+	struct list_head mdbs;		/* multicast groups in L2MC (us48_cmic_sw.c IGMP snooping); rtnl */
+	u32 mrouters;			/* multicast router ports (lports) */
+	bool br_mrouter;		/* the bridge itself is a multicast router: the CPU gets every group */
+};
+
+/* A bond of ports of one unit = an ASIC trunk group (us48_cmic_sw.c "Link aggregation"); rtnl. */
+#define US48_LAG_MAX		32	/* trunk ids 0..31: inside both ING_CONFIG_64.TRUNKS128 modes */
+struct us48_lag {
+	struct net_device *dev;		/* the bond */
+	struct us48_cmic *u;		/* unit of its ports */
+	u8 tgid;			/* trunk id */
+	u32 members, tx;		/* lports in the bond / those LACP lets transmit (link up, tx_enabled) */
 };
 
 /* Logical port numbers are the chip's p2l view of the physical SerDes: board.md "Physical -> logical". */
@@ -152,8 +164,11 @@ struct us48_port {
 	u32 sfp_changes;		/* EEPROM change events this insertion */
 	u32 sfp_npoll;			/* polls with the module present this insertion */
 	struct us48_br *br;		/* offloaded bridge (switchdev), NULL = private VLAN; rtnl */
+	struct us48_lag *lag;		/* trunk group of the bond the port is in (us48_cmic_sw.c), NULL = none; rtnl */
 	u8 stp;				/* BR_STATE_* of the port in br */
 	bool learning;			/* BR_LEARNING: PORT_TAB CML 8 while in br */
+	bool isolated;			/* BR_ISOLATED while in br: EGR_MASK (us48_cmic_sw.c isolation_sync); rtnl */
+	unsigned long mir_cookie[2];	/* tc matchall mirror with this port as source, [0] ingress [1] egress; 0 = none */
 	u16 rx_vid;			/* VLAN tag stripped on RX: vid, br->vid while bridged, none (0xffff) VLAN-aware */
 	struct us48_pvlan *pv;		/* bridge VLANs of the port (us48_cmic_sw.c) while in br; rtnl */
 	struct us48_pstats *hw;		/* hardware counters (us48_cmic_stats.c), NULL = CPU-path stats only */
@@ -228,7 +243,10 @@ struct us48_cmic {
 	bool tx_stopped;		/* port queues stopped on ring full; reap wakes them once */
 	struct us48_ser *ser;		/* table parity/ECC detection (us48_cmic_ser.c), NULL = off */
 	struct us48_br br[US48_BR_MAX];	/* switchdev bridges on this unit; rtnl */
+	DECLARE_BITMAP(l2mc_used, 1024);	/* L2MC entries in use (IGMP snooping groups); rtnl */
 	u8 l2_modid;			/* MODULE_ID of own ports in L2X/L2_USER_ENTRY (PORT_TAB.MY_MODID); rtnl */
+	struct us48_port *mir_to;	/* mirror destination (MTP slot 0) while mir_in | mir_out; fp_mutex */
+	u32 mir_in, mir_out;		/* lports mirrored on ingress / egress (us48_mirror_set) */
 #define US48_L2U_TRAPS	2
 	int l2u[US48_L2U_TRAPS];	/* L2_USER_ENTRY index of each CPU trap (us48_cmic_sw.c l2u_trap), -1 = none */
 	bool l2u_ours[US48_L2U_TRAPS];	/* we wrote it (removed with the last bridge) */
@@ -278,6 +296,11 @@ int us48_setup_tc(struct net_device *nd, enum tc_setup_type type, void *type_dat
 void us48_fp_unit_exit(struct us48_cmic *u);
 int us48_fp_sys_init(struct us48_cmic *u);		/* system slice: CPU queue classes (us48_cmic_cpuq.c) */		/* start of remove: the unit's rules out of the hardware */
 void us48_fp_port_gone(struct us48_port *p);		/* NETDEV_UNREGISTER of a port (incl. netns move) */
+/* Port mirroring (us48_cmic_sw.c), from tc matchall + mirred mirror in us48_cmic_fp.c; caller holds fp_mutex. */
+int us48_mirror_set(struct us48_port *src, struct us48_port *to, bool egress, bool on);
+struct tc_tbf_qopt_offload;
+int us48_tbf_setup(struct us48_port *p, struct tc_tbf_qopt_offload *q);	/* root tbf -> egress meter (us48_cmic_storm.c) */
+void us48_mirror_port_gone(struct us48_port *p);
 
 /* Table parity/ECC error detection (us48_cmic_ser.c, docs/ser.md, #219): probe end / remove; unit 1 INTx hook; ethtool -S. */
 void us48_ser_unit_init(struct us48_cmic *u);

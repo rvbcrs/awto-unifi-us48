@@ -31,7 +31,13 @@
 # stp.port_mode=disabled = BPDU filter + edge port), LLDP-MED voice VLAN (switch.vlan.<i>.port.<N>.voice: an lldpd
 # policy, lldpd restarted), flow control (flowctrl: ethtool -A, pause negotiated; copper ports only), jumbo frames
 # (switch.jumboframes + switch.mtu: the bridged ports' MTU, br0 stays at 1500) and loop protection (keepalive: the
-# ports loopd watches; an admin up or inform-cmd port-recovery ends an error-disable). Everything else that is new or
+# ports loopd watches; an admin up or inform-cmd port-recovery ends an error-disable). Port isolation (isolation:
+# the bridge flag isolated, offloaded to EGR_MASK by the driver), egress rate limit (egress_rate_limit_kbps: tc tbf,
+# offloaded to the port's egress meter), port mirroring (opmode=mirror + mirror_port: tc
+# matchall + mirred on the source port, offloaded) and link aggregation (opmode=aggregate + lag: bond lag<lag>, 802.3ad
+# LACP, a br0 port that the driver makes an ASIC trunk group; the VLAN, isolation and STP settings of its lowest port
+# are the bond's) and IGMP snooping (switch.vlan.<i>.igmp_*: the bridge snoops IGMP/MLD for all networks when one has
+# it on, the driver puts the groups in the ASIC; UnifiFW docs/MCAD_INFORM_PROTOCOL.md 21). Everything else that is new or
 # changed is listed as "not applied: <key pattern>" (a management VLAN other than 1: ge1 is a port of its own whose
 # ASIC VLAN drops other tags, see UnifiFW docs/MCAD_INFORM_PROTOCOL.md 19; LLDP-MED off per port or with topology
 # notifications: lldpd has neither).
@@ -89,9 +95,11 @@ wr() {	# file, content
 	else printf '%s\n' "$2" > "$1" || { echo "cfg-apply: cannot write $1" >&2; fail=1; }; fi
 }
 port_if() { for i in ge$1 xe$1; do [ -e "$NET/$i" ] && { echo "$i"; return; }; done; echo "ge$1"; }
-bridged() {	# port, what: true when the port is a bridge port, else says once per port and what that it is not
-	i=$(port_if "$1")
+tif() { case $1 in lag*) echo "$1" ;; *) port_if "$1" ;; esac; }	# bridge-op target: a port number or a bond
+bridged() {	# port or bond, what: true when it is a bridge port, else says once per target and what that it is not
+	i=$(tif "$1")
 	[ -e "$NET/$i/brport" ] && return 0
+	case " $made " in *" $i "*) return 0 ;; esac	# a bond this run made (lag op), in br0 since
 	case " $nobr " in *" $1:$2 "*) ;; *) echo "cfg-apply: port $1: $i is not in a bridge, $2 not applied" >&2; nobr="$nobr $1:$2" ;; esac
 	return 1
 }
@@ -240,6 +248,53 @@ function storm(A, b, p, report,   t, c, i, v, r, s) {	# storm_ctl "bc umc dlf": 
 	}
 	return s
 }
+function egr(A, b, p, report,   v) {	# egress limit in kbit/s (64..9999999, as the controller checks), "off" when none or bad
+	v = g(A, b "egress_rate_limit_kbps", "")
+	if (v == "") return "off"
+	if (v ~ /^[0-9]+$/ && v + 0 >= 64 && v + 0 <= 9999999) return v + 0
+	if (report) out("bad", p, "egress rate limit " v)
+	return "off"
+}
+function mirsrc(A, b, p, report,   v) {	# the port mirrored to mirror destination p, "-" when none or bad
+	v = g(A, b "mirror_port", "")
+	if (v ~ /^[0-9]+$/ && v + 0 != p && ((v + 0) in P)) return v + 0
+	if (report) out("bad", p, "mirror port " v)
+	return "-"
+}
+function lagof(A, p, report,   v) {	# the bond port p is in (opmode=aggregate + lag 1..26: the stock session count), "-" = none
+	if (g(A, "switch.port." p ".opmode", "") != "aggregate") return "-"
+	v = g(A, "switch.port." p ".lag", "")
+	if (v ~ /^[0-9]+$/ && v + 0 >= 1 && v + 0 <= 26) return v + 0
+	if (report) out("bad", p, "lag " v)
+	return "-"
+}
+function tgt(A, MA, p,   l) {	# bridge port that carries the bridge settings of p: p, "lag<L>" for the lowest port of a bond, "" for its others
+	l = lagof(A, p, 0)
+	return l == "-" ? p : MA[l] == p ? "lag" l : ""
+}
+function osrc(p, t,   l) {	# port whose settings target t had in the old config, "" = t is a new bridge port (defaults)
+	if (t !~ /^lag/) return tgt(O, OMA, p) == p ? p : ""
+	l = substr(t, 4) + 0; return (l in OMA) ? OMA[l] : ""
+}
+function igmp(A, report,   k, a, n, q, f, i, r, m, x, v) {	# "off" | "on <querier> <response s> <membership s> <router expiry s>
+	# <fast leave>", "bad": the bridge snoops for all networks when one has it (the lowest such network gives the times)
+	for (k in A)
+		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_snooping$/ && A[k] == "true") {
+			split(k, a, "[.]")
+			if (g(A, "switch.vlan." a[3] ".status", "enabled") == "enabled" && (!n || a[3] + 0 < n)) n = a[3] + 0
+		}
+	if (!n) return "off"
+	for (k in A) {
+		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_querier$/ && A[k] != "") q = 1
+		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_fastleave$/ && A[k] == "true") f = 1
+	}
+	i = "switch.vlan." n "."
+	r = g(A, i "igmp_maxresponse", "10"); m = g(A, i "igmp_groupmembership", "260"); x = g(A, i "igmp_mcrtrexpiretime", "255")
+	split(r " " m " " x, a, " ")
+	for (k = 1; k <= 3; k++)
+		if (a[k] !~ /^[0-9]+$/ || a[k] + 0 < 1 || a[k] + 0 > 3600) { if (report) out("bad", 0, "IGMP snooping setting " a[k]); return "bad" }
+	return "on " (q + 0) " " (r + 0) " " (m + 0) " " (x + 0) " " (f + 0)
+}
 function psec(A, b, p, report,   i, m, s) {	# "off" | "on[ mac ...]" in list order, MACs lower case; bad ones dropped
 	if (g(A, b "port-security", "") != "enabled") return "off"
 	s = "on"
@@ -285,6 +340,11 @@ function chg(op, p, nv, ov) { if (nv != ov) out(op, p, nv) }
 	else { O[k] = v; hadold = 1 }
 }
 END {
+	for (p = 1; p <= 64; p++) {	# the lowest port of each bond carries its bridge settings
+		if (!(p in P)) continue
+		x = lagof(N, p, 1); if (x != "-" && !(x in NMA)) NMA[x] = p
+		x = lagof(O, p, 0); if (x != "-" && !(x in OMA)) OMA[x] = p
+	}
 	for (p = 1; p <= 64; p++) {
 		if (!(p in P)) continue
 		b = "switch.port." p "."
@@ -292,8 +352,12 @@ END {
 		if (g(N, b "poe", "") != "") chg("poe", p, N[b "poe"], g(O, b "poe", ""))
 		chg("link", p, link(N, b), link(O, b))
 		chg("admin", p, g(N, b "status", "") == "disabled" ? "down" : "up", g(O, b "status", "") == "disabled" ? "down" : "up")
-		m = g(N, b "opmode", "switch")
-		if (m != "switch" && m != g(O, b "opmode", "switch")) out("skip", p, "switch.port.N.opmode=" m)
+		x = lagof(N, p, 0); y = lagof(O, p, 0)
+		if (x != y) out("lag", p, x " " y)	# first: the bridge settings below may go to the bond
+		t = tgt(N, NMA, p); os = osrc(p, t)
+		m = g(N, b "opmode", "switch"); y = g(O, b "opmode", "switch")
+		x = m == "mirror" ? mirsrc(N, b, p, 1) : "-"; y = y == "mirror" ? mirsrc(O, b, p, 0) : "-"
+		if (x != y) out("mir", p, x " " y)
 		chg("storm", p, storm(N, b, p, 1), storm(O, b, p, 0))
 		x = psec(N, b, p, 1); y = psec(O, b, p, 0)
 		if (x != y) {	# on: entries first, then the limit; off: the limit goes first, then the entries
@@ -304,6 +368,9 @@ END {
 			if (NS[1] == "on" && OS[1] != "on") out("ll", p, "0 drop")
 		}
 		chg("fc", p, g(N, b "flowctrl", "") == "enabled" ? "on" : "off", g(O, b "flowctrl", "") == "enabled" ? "on" : "off")
+		chg("egr", p, egr(N, b, p, 1), egr(O, b, p, 0))
+		if (t != "") chg("iso", t, g(N, b "isolation", "") == "enabled" ? "on" : "off",
+				 os != "" && g(O, "switch.port." os ".isolation", "") == "enabled" ? "on" : "off")
 		for (k = 1; k <= 2; k++) {	# LLDP-MED off on one port, topology change traps: not offered (lldpd -M 4 on every port)
 			x = k == 1 ? "lldpmed.opmode" : "lldpmed.topology_notify"; y = k == 1 ? "disabled" : "enabled"
 			if (g(N, b x, "") == y && g(O, b x, "") != y) out("skip", p, "switch.port.N." x "=" y)
@@ -313,10 +380,11 @@ END {
 	n = 0; for (v in U) L[++n] = v + 0
 	for (i = 2; i <= n; i++) { v = L[i]; for (j = i - 1; j > 0 && L[j] > v; j--) L[j + 1] = L[j]; L[j + 1] = v }
 	for (p = 1; p <= 64; p++) {
-		if (!(p in P)) continue
+		if (!(p in P) || (t = tgt(N, NMA, p)) == "") continue
+		os = osrc(p, t)
 		for (i = 1; i <= n; i++) {
-			v = L[i]; nf = g(NM, p SUBSEP v, ""); of = g(OM, p SUBSEP v, "")
-			if (nf != of) out("vlan", p, v " " (nf == "" ? "-" : substr(nf, 2)))
+			v = L[i]; nf = g(NM, p SUBSEP v, ""); of = os != "" ? g(OM, os SUBSEP v, "") : ""
+			if (nf != of) out("vlan", t, v " " (nf == "" ? "-" : substr(nf, 2)))
 		}
 	}
 	chg("vf", 0, filt(N), filt(O))
@@ -335,12 +403,16 @@ END {
 	if (x != y) out("stp", 0, x)
 	if (x != "off")	# a port setting goes again when STP comes back on: mstpd took the bridge afresh
 		for (p = 1; p <= 64; p++) {
-			if (!(p in P)) continue
+			if (!(p in P) || (t = tgt(N, NMA, p)) == "") continue
+			os = osrc(p, t)
 			nm = g(N, "switch.port." p ".stp.port_mode", "") == "disabled" ? "off" : "on"
-			om = g(O, "switch.port." p ".stp.port_mode", "") == "disabled" ? "off" : "on"
-			if (nm != om || (y == "off" && nm == "off")) out("stpport", p, nm)
+			om = os != "" && g(O, "switch.port." os ".stp.port_mode", "") == "disabled" ? "off" : "on"
+			if (nm != om || (y == "off" && nm == "off")) out("stpport", t, nm)
 		}
 	chg("med", 0, med(N, MN), med(O, MO))
+	x = igmp(N, 1); y = igmp(O, 0)
+	if (x == "bad") x = y	# keep what runs
+	chg("igmp", 0, x, y == "bad" ? "off" : y)
 	chg("mtu", 0, jumbo(N, 1), jumbo(O, 0))
 	x = y = ""
 	for (p = 1; p <= 64; p++) {
@@ -349,7 +421,7 @@ END {
 	}
 	chg("ka", 0, x, y)
 	for (k in N) {
-		if (k ~ /^switch\.port\.[0-9]+\.(name|poe|autoneg|speed|duplex|status|opmode|pvid)$/ || k ~ /^(resolv\.(status|nameserver\.)|ntpclient\.|sshd\.auth\.key\.|users\.)/) continue
+		if (k ~ /^switch\.port\.[0-9]+\.(name|poe|autoneg|speed|duplex|status|opmode|pvid|lag)$/ || k ~ /^(resolv\.(status|nameserver\.)|ntpclient\.|sshd\.auth\.key\.|users\.)/) continue
 		if (k == "sshd.auth.passwd") continue	# part of the users op
 		if (k ~ /^(syslog\.|netconsole\.|(system|locale)\.timezone$|resolv\.host\.1\.name$|system\.resetbtn$)/) continue	# log, nc, host, rb
 		if (k ~ /^switch\.snmp\.(status|version|location|contact|community\.public\.name)$/) continue	# snmp
@@ -359,9 +431,12 @@ END {
 		if (k ~ /^((netconf|route|dhcpc)\.status|netconf\.1\.(status|up))$/ && N[k] == "enabled") continue
 		if ((k ~ /^(netconf|dhcpc)\.1\.devname$/ && N[k] == "eth0") || (k == "netconf.1.autoip.status" && N[k] == "disabled") || k == "netconf.1.promisc") continue
 		if (k ~ /^switch\.vlan\.[0-9]+\.(id|mode|status|port\.[0-9]+\.(mode|voice))$/) continue
-		# storm, ll/fdb, fc, skip (LLDP-MED), stpport, ka; stp, mtu
-		if (k ~ /^switch\.port\.[0-9]+\.(stormctrl\.(status|type|bcast|mcast|ucast)|port-security(\.mac\.[0-9]+)?|flowctrl|lldpmed\.(opmode|topology_notify)|stp\.port_mode|keepalive)$/) continue
+		# storm, ll/fdb, fc, egr, iso, mir, skip (LLDP-MED), stpport, ka; stp, mtu
+		if (k ~ /^switch\.port\.[0-9]+\.(stormctrl\.(status|type|bcast|mcast|ucast)|port-security(\.mac\.[0-9]+)?|flowctrl|isolation|mirror_port|egress_rate_limit_kbps|lldpmed\.(opmode|topology_notify)|stp\.port_mode|keepalive)$/) continue
 		if (k ~ /^switch\.(stp\.(status|version|priority)|jumboframes|mtu)$/) continue
+		# igmp; report suppression the bridge does not do (it forwards every report to the router ports)
+		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_(snooping|fastleave|maxresponse|mcrtrexpiretime|groupmembership|querier)$/) continue
+		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_supression$/ && N[k] == "false") continue
 		if (k ~ /^unifi\./ || k == "system.analytics.status") continue	# controller bookkeeping, nothing to apply
 		if (k == "switch.managementvlan" && N[k] == "1") continue	# = boot state
 		if ((k in O) && O[k] == N[k]) continue
@@ -372,7 +447,7 @@ END {
 
 while IFS=$TAB read -r op p v; do
 	case $op in alias | link | admin | vlan | storm | ll | fdb | fc | stpport)	# a port without a netdev (unit 1 taken out by S04us48-net): named once below, not a failure
-		[ -n "$DRY" ] || [ -e "$NET/$(port_if "$p")" ] || { case " $nodev " in *" $p "*) ;; *) nodev="$nodev $p" ;; esac; continue; } ;;
+		[ -n "$DRY" ] || [ -e "$NET/$(tif "$p")" ] || case " $made " in *" $p "*) true ;; *) false ;; esac || { case " $nodev " in *" $p "*) ;; *) nodev="$nodev $p" ;; esac; continue; } ;;
 	esac
 	case $op in
 	alias) wr "$NET/$(port_if "$p")/ifalias" "$v" ;;	# busybox ip has no "alias"
@@ -406,6 +481,49 @@ while IFS=$TAB read -r op p v; do
 		set -- $v
 		mstp setforcevers "$BR" "$2"
 		mstp settreeprio "$BR" 0 "$3" ;;
+	egr)	# egress rate limit: tbf as the root qdisc, offloaded to the port's egress meter (the driver: rate in 64 kbit/s
+		# steps, bucket = burst in 4 KB steps); burst = 10 ms at the rate, at least 16 KB
+		i=$(port_if "$p")
+		if [ "$v" = off ]; then run tc qdisc del dev "$i" root; continue; fi
+		b=$((v * 125 / 100)); [ $b -ge 16384 ] || b=16384
+		run tc qdisc replace dev "$i" root tbf rate "${v}kbit" burst $b latency 10ms ;;
+	lag)	# v = "<new> <old>" bond numbers, "-" = none: the port leaves bond lag<old> (deleted when it was the last; the
+		# port goes back into br0) and/or joins bond lag<new>: 802.3ad LACP, hash layer2+3 (busybox ip takes no bond
+		# options: sysfs), made on first use as a br0 port. The driver makes the bond an ASIC trunk group (one unit).
+		set -- $v; i=$(port_if "$p")
+		if [ "$2" != - ]; then
+			run ip link set "$i" nomaster
+			[ -n "$DRY" ] || [ -n "$(cat "$NET/lag$2/bonding/slaves" 2>/dev/null)" ] || run ip link del "lag$2"
+			[ "$1" = - ] && { run ip link set "$i" master "$BR"; run ip link set "$i" up; continue; }
+		fi
+		b=lag$1
+		if [ ! -e "$NET/$b" ] && case " $made " in *" $b "*) false ;; *) true ;; esac; then
+			[ -n "$DRY" ] || modprobe bonding 2>/dev/null
+			run ip link add "$b" type bond
+			wr "$NET/$b/bonding/mode" 802.3ad
+			wr "$NET/$b/bonding/xmit_hash_policy" layer2+3
+			wr "$NET/$b/bonding/miimon" 100
+			run ip link set "$b" master "$BR"
+			run ip link set "$b" up
+			made="$made $b"
+		fi
+		[ "$2" != - ] || run ip link set "$i" nomaster	# out of br0
+		run ip link set "$i" down	# bonding enslaves a port that is down
+		run ip link set "$i" master "$b"
+		run ip link set "$i" up ;;
+	iso)	# an isolated port forwards to no other isolated port (the driver keeps that in EGR_MASK, both units)
+		bridged "$p" "isolation" || continue
+		run bridge link set dev "$i" isolated "$v" ;;
+	mir)	# v = "<source> <old source>", "-" = none: port p gets a copy of all the source receives and sends (tc matchall +
+		# mirred on both clsact hooks of the source, offloaded by the driver: one destination per switch unit)
+		set -- $v
+		if [ "$2" != - ]; then for h in ingress egress; do run tc filter del dev "$(port_if "$2")" $h pref 1; done; fi
+		[ "$1" = - ] && continue
+		ms=$(port_if "$1")
+		run tc qdisc replace dev "$ms" clsact
+		for h in ingress egress; do
+			run tc filter add dev "$ms" $h pref 1 protocol all matchall skip_sw action mirred egress mirror dev "$(port_if "$p")"
+		done ;;
 	stpport)	# off = no STP on the port: BPDUs neither sent nor taken, forwarding at once (edge)
 		bridged "$p" "the STP setting" || continue
 		if [ "$v" = off ]; then v=yes; else v=no; fi
@@ -429,12 +547,25 @@ while IFS=$TAB read -r op p v; do
 			i=$(port_if "$n")
 			[ -e "$NET/$i/brport" ] && run ip link set "$i" mtu "$v"
 		done
+		for b in "$NET"/lag*; do [ -e "$b/brport" ] && run ip link set "${b##*/}" mtu "$v"; done	# bonds pass it to their ports
 		run ip link set "$BR" mtu 1500 ;;
 	ka) wr "$KAF" "$v" ;;	# loopd reads the list when it changes
+	igmp)	# v = "off" | "on <querier 0|1> <max response s> <membership s> <router expiry s> <fast leave 0|1>" (awk-made, numbers
+		# checked): the bridge snoops IGMP/MLD (times in centiseconds), the driver puts its groups in the ASIC (L2MC)
+		set -- $v
+		if [ "$1" = off ]; then wr "$NET/$BR/bridge/multicast_snooping" 0; continue; fi
+		wr "$NET/$BR/bridge/multicast_snooping" 1
+		wr "$NET/$BR/bridge/multicast_querier" "$2"
+		wr "$NET/$BR/bridge/multicast_query_response_interval" $(($3 * 100))
+		wr "$NET/$BR/bridge/multicast_membership_interval" $(($4 * 100))
+		wr "$NET/$BR/bridge/multicast_querier_interval" $(($5 * 100))
+		for n in $(seq 1 64); do i=$(port_if "$n"); [ -e "$NET/$i/brport" ] && wr "$NET/$i/brport/multicast_fast_leave" "$6"; done
+		for b in "$NET"/lag*; do [ -e "$b/brport" ] && wr "$b/brport/multicast_fast_leave" "$6"; done ;;
 	bad) if [ "$p" = 0 ]; then echo "cfg-apply: bad $v, ignored" >&2; else echo "cfg-apply: port $p: bad $v, ignored" >&2; fi; fail=1 ;;
-	vlan)	# v = "vid flags": flags "-" = leave, else the bridge vlan add flags (none = tagged); awk-made, vid checked there
-		i=$(port_if "$p")
-		if [ ! -e "$NET/$i/brport" ]; then
+	vlan)	# v = "vid flags": flags "-" = leave, else the bridge vlan add flags (none = tagged); awk-made, vid checked there;
+		# p = a port number or a bond (lag op)
+		i=$(tif "$p")
+		if [ ! -e "$NET/$i/brport" ] && case " $made " in *" $i "*) false ;; *) true ;; esac; then
 			case " $nobr " in *" $p "*) ;; *) echo "cfg-apply: port $p: $i is not in a bridge, VLANs not applied" >&2; nobr="$nobr $p" ;; esac
 			continue
 		fi

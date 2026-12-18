@@ -13,6 +13,7 @@ exec 2>/dev/kmsg
 brctl addbr br0 || { echo "us48-bridge: addbr failed rc=$?" > /dev/kmsg; exit 1; }
 brctl setfd br0 4
 brctl stp br0 on
+echo 0 > /sys/class/net/br0/bridge/multicast_snooping	# IGMP snooping off, as stock; cfg-apply turns it on (igmp_snooping)
 echo 1 > /proc/sys/net/ipv6/conf/br0/disable_ipv6
 ip link set br0 up
 n=0

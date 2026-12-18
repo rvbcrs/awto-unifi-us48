@@ -9,7 +9,7 @@ busybox:1.37 image (the rootfs busybox version).
 
   python3 scripts/cfg_apply_test.py [--busybox]
 """
-import os, pathlib, subprocess, sys, tempfile
+import os, pathlib, shutil, subprocess, sys, tempfile
 
 SCRIPT = pathlib.Path(__file__).resolve().parent.parent / "mainline/rootfs/overlay/usr/sbin/cfg-apply"
 BUSYBOX = "--busybox" in sys.argv
@@ -113,15 +113,15 @@ def main():
     evil = base_cfg(**{"switch.port.7.name": "$(touch PWNED);`touch PWNED`", "switch.port.8.poe": "passive24v",
                        "switch.port.9.autoneg": "disabled", "switch.port.9.speed": "1;reboot", "switch.port.9.duplex": "enabled",
                        "switch.port.10.status": "disabled", "switch.port.11.isolation": "enabled",
-                       "switch.port.12.opmode": "aggregate", "resolv.nameserver.1.status": "enabled",
+                       "switch.port.12.opmode": "aggregate", "switch.port.12.lag": "1;reboot", "resolv.nameserver.1.status": "enabled",
                        "resolv.nameserver.1.ip": "1.1.1.1", "resolv.nameserver.2.status": "enabled",
                        "resolv.nameserver.2.ip": "*;rm"})
     rc, out, err, cmds = run(evil, old=base)
     assert not (t / "PWNED").exists() and (net / "ge7/ifalias").read_text() == "$(touch PWNED);`touch PWNED`\n"
     assert (pse / "5-0029/port4_enable").read_text().strip() == "1", "passive24v must not touch the port"
     assert "port 8 poe=passive24v not applied" in err and "bad speed" in err and "bad nameserver *;rm" in err, err
-    assert "ip link set ge10 down" in cmds and "not applied: switch.port.N.isolation" in err, (cmds, err)  # no HW offload
-    assert "not applied: port 12: switch.port.N.opmode=aggregate" in err, err
+    assert "ip link set ge10 down" in cmds and "bridge link set dev ge11 isolated on" in cmds, (cmds, err)
+    assert "port 12: bad lag 1;reboot, ignored" in err and not any("lag" in c for c in cmds), (cmds, err)
     assert (t / "resolv.conf").read_text() == "nameserver 1.1.1.1\n"
     assert rc == 1, "a refused value is a failure"
 
@@ -395,6 +395,81 @@ def main():
     dn = base_cfg(**{"switch.port.10.status": "disabled"})
     rc, out, err, cmds = run(base, "-n", old=dn)
     assert out == ["ip link set ge10 up", f"rm -f {t}/errdisable/10"], out
+    # 25. port isolation (bit 0x4; sent only when on): isolated ports never forward to each other (bridge flag, offloaded)
+    iso = base_cfg(**{"switch.port.3.isolation": "enabled", "switch.port.5.isolation": "enabled"})
+    rc, out, err, cmds = run(iso, "-n", old=base)
+    assert out == ["bridge link set dev ge3 isolated on", "bridge link set dev ge5 isolated on"] and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=iso)
+    assert out == ["bridge link set dev ge3 isolated off", "bridge link set dev ge5 isolated off"], out
+    rc, out, err, cmds = run(base_cfg(**{"switch.port.1.isolation": "enabled"}), "-n", old=base)
+    assert out == [] and "port 1: ge1 is not in a bridge, isolation not applied" in err, (out, err)
+    # 26. port mirroring (opmode=mirror + mirror_port, no bit; max_mirror_sessions 1): port 7 gets a copy of what port 3
+    #     receives and sends: tc matchall + mirred mirror on both clsact hooks of ge3, offloaded by the driver
+    add = lambda s, d: ["tc qdisc replace dev ge%d clsact" % s] + [
+        f"tc filter add dev ge{s} {h} pref 1 protocol all matchall skip_sw action mirred egress mirror dev ge{d}"
+        for h in ("ingress", "egress")]
+    dele = lambda s: [f"tc filter del dev ge{s} {h} pref 1" for h in ("ingress", "egress")]
+    mi = base_cfg(**{"switch.port.7.opmode": "mirror", "switch.port.7.mirror_port": "3"})
+    rc, out, err, cmds = run(mi, "-n", old=base)
+    assert out == add(3, 7) and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=mi)
+    assert out == dele(3) and not err, (out, err)
+    mj = base_cfg(**{"switch.port.7.opmode": "mirror", "switch.port.7.mirror_port": "4"})
+    rc, out, err, cmds = run(mj, "-n", old=mi)
+    assert out == dele(3) + add(4, 7), out
+    for bad in ("7", "x", "99"):
+        rc, out, err, cmds = run(base_cfg(**{"switch.port.7.opmode": "mirror", "switch.port.7.mirror_port": bad}), "-n", old=base)
+        assert out == [] and f"port 7: bad mirror port {bad}" in err, (bad, out, err)
+    # 27. egress rate limit (bit 0x20; 64..9999999 kbit/s): tc tbf as the port's root qdisc, offloaded to the port's egress
+    #     meter; burst = 10 ms at the rate, at least 16 KB
+    eg = base_cfg(**{"switch.port.4.egress_rate_limit_kbps": "10000", "switch.port.5.egress_rate_limit_kbps": "1000000"})
+    rc, out, err, cmds = run(eg, "-n", old=base)
+    assert out == ["tc qdisc replace dev ge4 root tbf rate 10000kbit burst 16384 latency 10ms",
+                   "tc qdisc replace dev ge5 root tbf rate 1000000kbit burst 1250000 latency 10ms"] and not err, (out, err)
+    rc, out, err, cmds = run(base, "-n", old=eg)
+    assert out == ["tc qdisc del dev ge4 root", "tc qdisc del dev ge5 root"] and not err, (out, err)
+    for bad in ("x", "63", "10000000"):
+        rc, out, err, cmds = run(base_cfg(**{"switch.port.4.egress_rate_limit_kbps": bad}), "-n", old=base)
+        assert out == [] and f"port 4: bad egress rate limit {bad}" in err, (bad, out, err)
+    # 28. link aggregation (opmode=aggregate + lag, max_aggregate_sessions 26): ports 9 and 10 into bond lag1 (802.3ad,
+    #     options through sysfs: busybox ip takes none), made as a br0 port; the lowest port's VLAN, isolation and STP
+    #     settings go to the bond, the other member's are not applied; leaving puts a port back into br0
+    vl10 = {"switch.vlan.1.status": "enabled", "switch.vlan.2.id": "10", "switch.vlan.2.mode": "tagged", "switch.vlan.2.status": "enabled"}
+    ag = base_cfg(**vl10, **{f"switch.port.{p}.{k}": v for p in (9, 10) for k, v in (("opmode", "aggregate"), ("lag", "1"))},
+                  **{"switch.port.9.isolation": "enabled", "switch.port.10.isolation": "enabled"})
+    mk = ["ip link add lag1 type bond", f"write {net}/lag1/bonding/mode 802.3ad", f"write {net}/lag1/bonding/xmit_hash_policy layer2+3",
+          f"write {net}/lag1/bonding/miimon 100", "ip link set lag1 master br0", "ip link set lag1 up"]
+    join = lambda p: [f"ip link set ge{p} nomaster", f"ip link set ge{p} down", f"ip link set ge{p} master lag1", f"ip link set ge{p} up"]
+    rc, out, err, cmds = run(ag, "-n", old=base_cfg(**vl10))
+    assert out == mk + join(9) + ["bridge link set dev lag1 isolated on"] + join(10) + \
+        ["bridge vlan add dev lag1 vid 1 pvid untagged", "bridge vlan add dev lag1 vid 10"] and not err, (out, err)
+    leave = lambda p: [f"ip link set ge{p} nomaster", f"ip link set ge{p} master br0", f"ip link set ge{p} up"]
+    rc, out, err, cmds = run(base_cfg(**vl10), "-n", old=ag)
+    assert out == leave(9) + leave(10) + [f"bridge vlan add dev ge{p} vid {v}" + (" pvid untagged" if v == 1 else "")
+                                          for p in (9, 10) for v in (1, 10)] and not err, (out, err)
+    a2 = base_cfg(**vl10, **{f"switch.port.{p}.{k}": v for p in (9, 10, 11) for k, v in (("opmode", "aggregate"), ("lag", "1"))},
+                  **{"switch.port.9.isolation": "enabled", "switch.port.10.isolation": "enabled"})
+    (net / "lag1/brport").mkdir(parents=True)  # lag1 as the first apply left it
+    rc, out, err, cmds = run(a2, "-n", old=ag)  # a third port: joins, nothing else changes (lag1 exists: not made again)
+    shutil.rmtree(net / "lag1")
+    assert out == ["ip link set ge11 nomaster", "ip link set ge11 down", "ip link set ge11 master lag1", "ip link set ge11 up"], (out, err)
+    for bad in ("0", "27", "x"):
+        rc, out, err, cmds = run(base_cfg(**{"switch.port.9.opmode": "aggregate", "switch.port.9.lag": bad}), "-n", old=base)
+        assert out == [] and f"port 9: bad lag {bad}" in err, (bad, out, err)
+    # 29. IGMP snooping (bit 0x100; per network, the bridge snoops for all: on when one network has it): the bridge
+    #     settings in centiseconds; querier on when a network names one; fast leave on every bridge port
+    ig = {**vl10, "switch.vlan.2.igmp_snooping": "true", "switch.vlan.2.igmp_fastleave": "true", "switch.vlan.2.igmp_maxresponse": "10",
+          "switch.vlan.2.igmp_mcrtrexpiretime": "180", "switch.vlan.2.igmp_groupmembership": "260", "switch.vlan.2.igmp_querier": "192.168.10.2",
+          "switch.vlan.2.igmp_supression": "false", "switch.vlan.1.igmp_snooping": "false", "switch.vlan.1.igmp_querier": ""}
+    br = f"{net}/br0/bridge"
+    rc, out, err, cmds = run(base_cfg(**ig), "-n", old=base_cfg(**vl10))
+    assert out == [f"write {br}/multicast_snooping 1", f"write {br}/multicast_querier 1", f"write {br}/multicast_query_response_interval 1000",
+                   f"write {br}/multicast_membership_interval 26000", f"write {br}/multicast_querier_interval 18000"] + \
+        [f"write {net}/ge{p}/brport/multicast_fast_leave 1" for p in range(2, 25)] and not err, (out, err)
+    rc, out, err, cmds = run(base_cfg(**vl10), "-n", old=base_cfg(**ig))
+    assert out == [f"write {br}/multicast_snooping 0"] and not err, (out, err)
+    rc, out, err, cmds = run(base_cfg(**{**ig, "switch.vlan.2.igmp_maxresponse": "x"}), "-n", old=base_cfg(**vl10))
+    assert out == [] and "bad IGMP snooping setting x" in err, (out, err)
     print(f"cfg_apply_test: ok ({'busybox:1.37' if BUSYBOX else 'host sh'})")
 
 
