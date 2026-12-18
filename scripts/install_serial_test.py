@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from install_from_stock import Refused  # noqa: E402
-from install_serial import Console, check, install, mdump, printenv, ymodem_send  # noqa: E402
+from install_serial import Console, check, in_slot, install, mdump, printenv, ymodem_send  # noqa: E402
 
 # md.b and printenv as U-Boot usw-v1.1.4.115 prints them (console log of 2026-12-15)
 MD = """02000000: 27 05 19 56 1b ca 08 e6 6b 20 db bb 00 58 3c 25    '..V....k ...X<%
@@ -82,6 +82,13 @@ for img, board in ((b"US-24 2612151400 x", "US-48"), (b"US-16 2612151400 x", Non
     except Refused as e:
         assert "build of this firmware" in str(e), e
 print("ok board match")
+# a build already in a slot boots from RAM as if installed (rc.sh: "^[^ ]* $B "): /config mounted, B copied to A
+assert in_slot(uimg(b"US-48 2612182202 7.4.0-rc6-norm"), "2612182202")
+assert in_slot(uimg(b"US-24 2612182202 x"), "2612182202")  # rc.sh does not look at the board
+for h in (uimg(b"US-48 2612181953 7.4.0-rc6-norm"), uimg(b"US-48 26121822020 x"), uimg(b"Ubiquiti 7.6.11.17272"),
+          b"\xff" * 64, b"\0" * 64, b""):
+    assert not in_slot(h, "2612182202"), h[32:]
+print("ok build already in a slot")
 
 
 class Pty:

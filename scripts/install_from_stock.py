@@ -48,7 +48,9 @@ BLOCK = 0x10000
 # Inside kernel0 (flash 0xE0000): slot A at 0, slot B at 0x700000 (flash 0x7E0000), trial flag at 0xDF0000 (0xED0000).
 SLOT_B, SLOT_B_MAX, FLAG = 0x700000, 0x6F0000, 0xDF0000
 # U-Boot builds whose boot commands (hush if, itest.l, sf erase, bootm returning on a bad image) were tried on hardware.
-UBOOT_OK = ("usw-v1.1.4.115",)
+# 1.1.6.122 (stock 7.5 and later): same default env and env check as 1.1.4.115, plus a 30 s watchdog that bootm stops;
+# A/B chain, stock fallback and install_serial.py live on a US-48 on 2026-12-18 (UnifiFW docs/INSTALL_FROM_STOCK.md 2).
+UBOOT_OK = ("usw-v1.1.4.115", "usw-v1.1.6.122")
 BOARDS = {"eb62": "US-48", "eb31": "US-24"}  # EEPROM sysid -> board in image names and the feed (us48-latest.txt)
 ENV = {  # added to the stock env; bttry/bta/btb as on the A/B update path (UnifiFW docs/OTA_PLAN.md 5)
     "bttry": "sf read 0x2000000 0xed0000 4; if itest.l *0x2000000 == 0x31595254; then sf probe; sf erase 0xed0000 0x10000;"

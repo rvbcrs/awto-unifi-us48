@@ -10,9 +10,9 @@ with DHCP, Python 3.9+ with pyserial (pip install pyserial), and the OpenSSH cli
 Stock firmware in Error-A12 starts no switch driver, so it has no network at all, and the stock U-Boot has no Ethernet
 driver on this board: the console port is the only way in. Only U-Boot and this firmware itself are used, never stock
 Linux (UnifiFW docs/INSTALL_FROM_STOCK.md, "A12"):
- 1. You switch the switch off and on. U-Boot's autoboot is stopped; checks: U-Boot build (usw-v1.1.4.115), the model in
-    the EEPROM (sysid 0xeb62 or 0xeb31; it picks the image from the feed), a valid stock image in kernel1 (the fallback:
-    uImage header and data CRC).
+ 1. You switch the switch off and on. U-Boot's autoboot is stopped; checks: U-Boot build (usw-v1.1.4.115 or
+    1.1.6.122), the model in the EEPROM (sysid 0xeb62 or 0xeb31; it picks the image from the feed), a valid stock image
+    in kernel1 (the fallback: uImage header and data CRC), and that neither slot already holds the build.
  2. The image is loaded into RAM (YMODEM) and started. A build that is in neither slot leaves the flash alone (rc.sh).
  3. Over the network (DHCP on port 1, SSH with a one-time key placed through the console and the host key read there):
     backup of all partitions to this computer, sha256 checked; slot B written and checked; slot A cleared.
@@ -38,7 +38,7 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from install_from_stock import BLOCK, BOARDS, ENV, UBOOT_OK, Refused, env_build, env_parse, fetch_image, say, uimage  # noqa: E402
+from install_from_stock import BLOCK, BOARDS, ENV, SLOT_B, UBOOT_OK, Refused, env_build, env_parse, fetch_image, say, uimage  # noqa: E402
 
 # Flash layout as this firmware's device tree has it (mainline/0041), in /proc/mtd order.
 OURS = [("u-boot", 0xC0000), ("u-boot-env", 0x10000), ("shmoo", 0x10000), ("kernel0", 0x700000), ("kernel0b", 0x6F0000),
@@ -220,6 +220,11 @@ def check(image: bytes, board: str | None) -> str:
     return name
 
 
+def in_slot(header: bytes, build: str) -> bool:
+    """does this slot header (64 bytes) hold that build? The same test as rc.sh: name at byte 32, "<board> <build> ..." """
+    return re.match(rf"[^ ]* {re.escape(build)} ", header[32:64].replace(b"\0", b"").decode("latin-1")) is not None
+
+
 def install(port: str, image: bytes | None, out: Path, baud: int, work: Path, dry: bool = False) -> None:
     if image is not None:
         check(image, None)  # before the power cycle
@@ -246,6 +251,11 @@ def install(port: str, image: bytes | None, out: Path, baud: int, work: Path, dr
     con.uboot(f"sf read {LOAD:#x} 0xfe0000 {64 + size:#x}", 180)
     if con.crc32(LOAD + 64, size) != dcrc:
         raise Refused("kernel1 holds no valid stock image (data CRC): no fallback, not installing")
+    for slot, off in (("A", 0xE0000), ("B", 0xE0000 + SLOT_B)):
+        if in_slot(con.flash(off, 64), name.split()[1]):  # rc.sh would take the RAM boot for an installed one
+            raise Refused(f"build {name.split()[1]} is already in slot {slot}: started from RAM it would mount /config "
+                          "and could copy slot B to A before the backup. Use a newer build, or the Update button in "
+                          "the UniFi controller")
     say("U-Boot {}, {}, image '{}', fallback in kernel1: {}".format(
         next(v for v in UBOOT_OK if v in ver), board, name, h[32:].split(b"\0")[0].decode(errors="replace")))
 

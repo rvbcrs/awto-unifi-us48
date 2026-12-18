@@ -146,7 +146,11 @@ def main() -> int:
             fake(root, parts(EEPROM=eeprom("eb31")))
             assert I.install(sw(), uimage("US-24 2612151200 x", b"x"), t / "bk-us24ok", reboot=False, dry=True)
             print("  ok  US-24-250W (sysid eb31): its own image passes every check (dry run)")
-            refused("is not one this installer was tested with", parts(), cmdline="ubootver=usw-v1.1.6.122 ubntbootid=0")
+            refused("is not one this installer was tested with", parts(), cmdline="ubootver=usw-v1.1.7.1 ubntbootid=0")
+            fake(root, parts(), cmdline="console=ttyS0 ubntbootid=1 ubnt_active_slot=1 ubnt_current_slot=1 "
+                                        "ubootver=usw-v1.1.6.122-gd2310f3e")  # as stock 7.5+ (docs/uboot.md)
+            assert I.install(sw(), IMAGE, t / "bk-uboot122", reboot=False, dry=True)
+            print("  ok  U-Boot usw-v1.1.6.122 (stock 7.5 and later) passes every check (dry run)")
             refused("no fallback", parts(kernel1=b"\xff" * 0xF10000))
             refused("env CRC wrong", parts(**{"u-boot-env": b"\xff" * 0x10000}))
             refused("not the stock one", parts(), mtd='mtd0: 000c0000 00010000 "u-boot"\n')
