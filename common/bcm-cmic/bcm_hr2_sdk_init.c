@@ -2336,6 +2336,7 @@ int bcm_hr2_core_pll_load(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg
 #define APP_IFG_BYTES		20	/* EGR_SHAPING_CONTROL: preamble 8 + IPG 12, Ethernet ports */
 #define APP_COSARB_WDRR		3	/* XQCOSARBSEL COSARB */
 #define APP_WDRR_WEIGHT(cos)	(8 * ((cos) + 1))
+#define APP_DSCP_PRI(d)		((d) < 16 ? (d) < 8 : (d) >> 3)	/* DSCP_TABLE PRI: class selector, 0 and 1 swapped */
 
 /*
  * Same on both units (stock unit 0 and unit 1 hold identical values, tmp/regsweep/stock_all.txt). Not written: FP keys/UDF
@@ -2344,7 +2345,7 @@ int bcm_hr2_core_pll_load(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg
 int bcm_hr2_app_config(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg)
 {
 	struct sdk s = { u };
-	u32 pbm = pbmp_all(cfg), port, cos, w[2];
+	u32 pbm = pbmp_all(cfg), port, cos, i, w[2], e[MAX_ENTRY_WORDS];
 	u64 v;
 
 	RMW_F(&s, BLK_MMU, MISCCONFIG, HR2_MISCCONFIG_OFFS, IPMC_IND_MODE, 1);
@@ -2388,6 +2389,40 @@ int bcm_hr2_app_config(struct bcm_cmic_unit *u, const struct bcm_hr2_cfg *cfg)
 		wreg(&s, BLK_MMU, PORT_REG(XQCOSARBSEL, port), FIELD_PREP(HR2_XQCOSARBSEL_COSARB_MASK, APP_COSARB_WDRR));
 		for (cos = 0; cos < HR2_WRRWEIGHT_COS_NUMELS; cos++)
 			RMW_F(&s, BLK_MMU, WRRWEIGHT_COS, PORT_COS(WRRWEIGHT_COS, cos, port), WEIGHT, APP_WDRR_WEIGHT(cos));
+	}
+	/*
+	 * QoS as stock: FASTPATH "classofservice trust ip-dscp", which ubntconf always writes. The SDK fills PORT_COS_MAP
+	 * (bcm_hu_cosq_config_set, hurricane/cosq.c: priority n -> COS n, 8..15 -> 7, COS_MAP_SEL 0) and ING_PRI_CNG_MAP
+	 * profile 0 (802.1p n -> priority n, TRUST_DOT1P_PTR 0) with table DMA (soc_profile_mem_add), so neither is in the
+	 * S-channel trace; without them every frame was in COS 0. The PORT_TAB bits and DSCP_TABLE are the trace's values:
+	 * DSCP and 802.1p trusted on the Ethernet ports, outgoing 802.1p kept (bcmPortControlPreservePacketPriority), DSCP
+	 * class selector -> priority with 0 and 1 swapped. The CPU queue does not follow this priority (us48_cmic_fp.c).
+	 */
+	for (i = 0; i < 16; i++) {
+		wclr(e);
+		FSET(e, PORT_COS_MAP, COS, i < 7 ? i : 7);
+		mput(&s, BLK_IPIPE, MEM_BASE(PORT_COS_MAP) + i, e, MEM_WORDS(PORT_COS_MAP));
+		wclr(e);
+		FSET(e, ING_PRI_CNG_MAP, PRI, i >> 1);	/* index 802.1p << 1 | CFI */
+		mput(&s, BLK_IPIPE, MEM_BASE(ING_PRI_CNG_MAP) + i, e, MEM_WORDS(ING_PRI_CNG_MAP));
+	}
+	for (port = 1; port < NUM_PORT; port++) {
+		if (!(pbm & BIT(port)))
+			continue;
+		mget(&s, BLK_IPIPE, MEM_BASE(PORT_TAB) + port, e, MEM_WORDS(PORT_TAB));
+		FSET(e, PORT_TAB, USE_INCOMING_DOT1P, 1);
+		if (!(cfg->hg_pbmp & BIT(port))) {
+			FSET(e, PORT_TAB, TRUST_DSCP_V4, 1);
+			FSET(e, PORT_TAB, TRUST_DSCP_V6, 1);
+			FSET(e, PORT_TAB, MAP_TAG_PKT_PRIORITY, 1);
+		}
+		mput(&s, BLK_IPIPE, MEM_BASE(PORT_TAB) + port, e, MEM_WORDS(PORT_TAB));
+		for (i = 0; !(cfg->hg_pbmp & BIT(port)) && i < 64; i++) {
+			wclr(e);
+			FSET(e, DSCP_TABLE, DSCP, i);
+			FSET(e, DSCP_TABLE, PRI, APP_DSCP_PRI(i));
+			mput(&s, BLK_IPIPE, MEM_BASE(DSCP_TABLE) + port * 64 + i, e, MEM_WORDS(DSCP_TABLE));
+		}
 	}
 	return s.bad;
 }

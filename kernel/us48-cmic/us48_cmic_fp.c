@@ -60,10 +60,13 @@ static const u8 fp_sel[FP_SYS_SLICE + 1][3] = { { 1, 5, 0 }, { 1, 0, 3 }, { 1, 5
 #define P_REDIR			42	/* REDIRECTION 15 b: modid << 6 | port */
 #define P_R_CHPRI		151
 #define P_Y_CHPRI		168
-#define P_G_CHPRI		192	/* 5 = new internal priority (also the CPU queue), 1 = new COS (egress queue only) */
+#define P_G_CHPRI		192	/* 1 = new COS (egress queue); 5 = new internal priority (unused: also the COS since the
+					 * stock COS map, bcm_hr2_app_config) */
 #define P_R_PRI			21
 #define P_Y_PRI			26
 #define P_G_PRI			31
+#define P_CH_CPU_COS		139	/* CHANGE_CPU_COS: CPU_COS is the CPU queue, whatever the internal priority */
+#define P_CPU_COS		36	/* 6 b */
 #define P_CTR_MODE		125	/* 1 = count in the even counter of the pair, 2 = odd */
 #define P_CTR_IDX		128	/* 7 b: pair within the slice */
 #define P_PARITY		229
@@ -453,14 +456,19 @@ static int fp_actions(struct flow_cls_offload *c, struct fp_rule *r)
 			bput(r->pol, P_G_REDIR, 3, 1);
 			bput(r->pol, P_REDIR, 15, (t->u->modid & 0x7f) << 6 | (t->cfg->lport & 0x3f));
 			break;
-		case FLOW_ACTION_PRIORITY:
+		case FLOW_ACTION_PRIORITY:	/* skbedit priority N: CPU queue N */
 		case FLOW_ACTION_RX_QUEUE_MAPPING:	/* skbedit queue_mapping N skip_sw: egress queue N (measured 2026-12-18) */
 			q = a->id == FLOW_ACTION_PRIORITY ? a->priority : a->rx_queue;
 			if (q > 7)
 				return fp_reject(c, "us48 fp: priority and queue 0..7 only");
-			if (bget(r->pol, P_G_CHPRI, 3))
-				return fp_reject(c, "us48 fp: one priority or queue_mapping per rule");
-			pol3(r->pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, a->id == FLOW_ACTION_PRIORITY ? 5 : 1);
+			if (a->id == FLOW_ACTION_PRIORITY ? bget(r->pol, P_CH_CPU_COS, 1) : bget(r->pol, P_G_CHPRI, 3))
+				return fp_reject(c, "us48 fp: one priority and one queue_mapping per rule");
+			if (a->id == FLOW_ACTION_PRIORITY) {
+				bput(r->pol, P_CH_CPU_COS, 1, 1);
+				bput(r->pol, P_CPU_COS, 6, q);
+				break;
+			}
+			pol3(r->pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, 1);
 			pol3(r->pol, P_R_PRI, P_Y_PRI, P_G_PRI, 5, q);
 			break;
 		default:
@@ -807,10 +815,15 @@ void us48_fp_port_gone(struct us48_port *p)
 	mutex_unlock(&fp_mutex);
 }
 
-/* System slice: CPU queue by DMAC on every port (docs/cpu-protect.md). Lowest index wins. */
+/*
+ * System slice: CPU queue by DMAC on every port (docs/cpu-protect.md). Lowest index wins. The CPU queue is set as such
+ * (CHANGE_CPU_COS), not as internal priority: that follows DSCP and 802.1p since the stock QoS trust, and a frame
+ * marked 7 would otherwise reach CPU queue 7 past the queue 0 cap. The last rule keeps everything else in queue 0.
+ */
 static const struct { u64 dmac, mask; u8 pri; } fp_sys[] = {
 	{ 0x0180c2000000ULL, 0xfffffffffff0ULL, 7 },	/* link-local control: STP, LACP, 802.1X, LLDP */
 	{ 0x027573343800ULL, 0xffffffffff00ULL, 6 },	/* the driver's own MACs (us48 prefix): host traffic */
+	{ 0, 0, 0 },					/* anything else: floods, whatever its DSCP or 802.1p */
 };
 
 int us48_fp_sys_init(struct us48_cmic *u)
@@ -826,8 +839,8 @@ int us48_fp_sys_init(struct us48_cmic *u)
 		kput(t, Q_DMAC, 48, fp_sys[i].dmac, fp_sys[i].mask);
 		dm_to_xy(t, 2, 236, 234);
 		bput(t, 0, 2, 3);
-		pol3(pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, 5);
-		pol3(pol, P_R_PRI, P_Y_PRI, P_G_PRI, 5, fp_sys[i].pri);
+		bput(pol, P_CH_CPU_COS, 1, 1);
+		bput(pol, P_CPU_COS, 6, fp_sys[i].pri);
 		bput(pol, P_CTR_MODE, 3, 1);
 		bput(pol, P_CTR_IDX, 7, i);
 		pol_parity(pol);

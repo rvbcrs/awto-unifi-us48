@@ -41,13 +41,14 @@ Stateless per-port rules in the ASIC field processor instead of the A9. Driver: 
   of each port show the hits of all its ports, counted from the moment the port's rule was added. A rule that does not
   fit is refused ("slice full (64 TCAM entries)").
 - Actions: accept (DropCancel), drop, trap (copy to CPU + drop), redirect to a switch port (`fwd to`; DGLP, crosses HiGig),
-  priority 0..7 (new internal priority: picks the CPU queue only), egress queue 0..7 (`skbedit queue_mapping`: new COS,
-  the queue the frame leaves a front port through). One priority or queue per rule. A rule without an action matches
+  priority 0..7 (`CHANGE_CPU_COS`: the CPU queue only), egress queue 0..7 (`skbedit queue_mapping`: new COS, the queue
+  the frame leaves a front port through, over the DSCP or 802.1p one). One priority and one queue per rule. A rule without an action matches
   and does nothing: as the first hit of its slice it stops the later rules of that slice (an ACL permit), while a rule
   in the other slice still applies. Every hardware rule has its own counter.
 - Board-tested on both units (#241): accept, drop, counters, port match, MAC match; tc drop, trap, redirect (cross-unit, both directions), priority.
   VLAN match, the 64-entry capacity, shared rules, the egress queue and rules without an action: board-tested on unit 0
-  of 48-1 (2026-12-18).
+  of 48-1 (2026-12-18). Priority as CPU queue (`CHANGE_CPU_COS`): tc `skbedit priority 3` put the frames in CPU queue 3
+  while their front-port COS stayed the DSCP one (step5e, 2026-12-18).
 - Not yet: police/meter, mirror (`dup`), IPv6, NAT (stateful: stays on the CPU zero-copy flowtable, `us48_cmic_zc.c`).
 
 ## Hardware facts (BCM53344, SDK 6.5.16 + board, 2026-12-15)
@@ -65,12 +66,17 @@ Stateless per-port rules in the ASIC field processor instead of the A9. Driver: 
 - `fp_stage_multi_stage` false: no VFP / EFP stage on this part.
 - FP_GLOBAL_MASK_TCAM IPBM is ignored (rule matched with IPBM of another port and with VALID 0): the port must be in the key. VALID still written (SDK).
 - X/Y TCAM encoding as L2_USER_ENTRY. Within a slice the lowest index wins; equal prio keeps insertion order (nft chain order).
-- Every front-port frame is in COS 0: `PORT_COS_MAP` (IPIPE 0x44480000 + i) is all zero and `COS_MAP_SEL` 0, so PCP is
-  not trusted. Egress schedules the 8 queues with WDRR (`XQCOSARBSEL` 3, weights in `WRRWEIGHT_COS`).
-- Policy `CHANGE_COS_OR_INT_PRI` (3 bits at 151 / 168 / 192, red / yellow / green): 5 = new internal priority, which
-  moves only the CPU queue (`CPU_COS_MAP`), a front port still sends in COS 0; 1 = new COS, the front-port queue
-  whatever `PORT_COS_MAP` says, CPU queue 0. Measured 2026-12-18 with `EGR_PERQ_XMT_COUNTERS` (EPIPE 0x34580000 +
-  lport × 8 + COS, packets in bits 0..26; matches the MIB TX count).
+- COS as stock (`bcm_hr2_app_config`, since 2026-12-18): internal priority from DSCP for IPv4 and IPv6 (`DSCP_TABLE`:
+  0-7 -> 1, 8-15 -> 0, 16-23 -> 2, ..., 56-63 -> 7), else from 802.1p of a tagged frame (`ING_PRI_CNG_MAP` profile 0,
+  identity), else 0; COS = internal priority (`PORT_COS_MAP` 0..15, `COS_MAP_SEL` 0). Before, `PORT_COS_MAP` and
+  `ING_PRI_CNG_MAP` were all zero and every front-port frame was in COS 0: the SDK writes both with table DMA, so the
+  stock S-channel trace never showed them. Egress schedules the 8 queues with WDRR (`XQCOSARBSEL` 3, weights in
+  `WRRWEIGHT_COS`, 8 × (COS + 1)).
+- Policy `CHANGE_COS_OR_INT_PRI` (3 bits at 151 / 168 / 192, red / yellow / green): 1 = new COS, the front-port queue
+  whatever the priority says; 5 = new internal priority (also the CPU queue through `CPU_COS_MAP`, and since the stock
+  COS map the front-port queue too; not used). `CHANGE_CPU_COS` (139) + `CPU_COS` (36, 6 b) set the CPU queue alone.
+  Measured 2026-12-18 with `EGR_PERQ_XMT_COUNTERS` (EPIPE 0x34580000 + lport × 8 + COS, packets in bits 0..26; matches
+  the MIB TX count; lport 0 = the CPU queues).
 - A redirect back to the ingress port is dropped, and so is one to ge1 (not in `br0`, so not in the frame's VLAN).
 - New int pri (priority action) shows as the CPU COS in RX DCB word 4 bits 5:0. Trapped copies set RX DCB w8 bit 12 and a w9 bit, and arrive with their VLAN tag (+4 bytes). Read with the `rx_dump=N` module parameter.
 - A port leaving a netns with a live offloaded chain: nft sends no unbind; the driver flushes the port's rules on NETDEV_UNREGISTER.

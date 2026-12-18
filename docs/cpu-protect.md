@@ -4,19 +4,20 @@ Keep the A9 and its management traffic alive while floods reach the CPU port. Co
 
 ## Mechanism
 
-- CPU queue = internal priority: stock `CPU_COS_MAP` rows 119-127 map int pri n -> queue n (X/Y TCAM, verified: int pri 5 -> queue 5).
-- FP system rules in physical slice 0 (F2 sel 5, any port); user rules sit in slices 1 (IPv4) and 2 (MAC), and a higher slice wins a conflicting action, so a user `priority` rule overrides these. Lowest index wins within the slice:
+- Stock `CPU_COS_MAP` rows 119-127 map int pri n -> queue n (X/Y TCAM, verified: int pri 5 -> queue 5). Since the stock QoS trust (2026-12-18) the internal priority follows DSCP and 802.1p, so a flood marked DSCP 56 would reach queue 7 past the queue 0 cap (measured on a prototype: 20 of 20 frames in queue 7). The system rules therefore set the CPU queue itself (FP `CHANGE_CPU_COS` + `CPU_COS`), and a last rule puts everything else in queue 0.
+- FP system rules in physical slice 0 (F2 sel 5, any port); user rules sit in slices 1 (IPv4), 2 (MAC) and 3 (QoS), and a higher slice wins a conflicting action, so a user `priority` rule (also `CHANGE_CPU_COS`) overrides these. A QoS rule (new COS) is another action and leaves the CPU queue alone. Lowest index wins within the slice:
 
 | DMAC | int pri / CPU queue | What |
 |---|---|---|
 | 01:80:c2:00:00:0x | 7 | link-local control: STP, LACP, 802.1X, LLDP |
 | 02:75:73:34:38:xx | 6 | the driver's own MACs (ports, bridges): host traffic |
-| anything else | 0 (default) | floods: broadcast, unknown unicast/multicast copies |
+| anything else (mask 0) | 0 | floods: broadcast, unknown unicast/multicast copies, whatever their DSCP or 802.1p |
 
 - CPU port (MMU port 0) scheduler: strict priority (`XQCOSARBSEL.COSARB` 0; was WRR 2).
 - Queue 0 cap: `PKTMAXBUCKETCONFIG[0]` pps + burst 256 (= RX ring), `PKTSHAPECONFIG.ENABLE` 1; SDK `hurricane2/cosq.c` sequence.
 - Module param `us48_cmic.cpu_flood_pps` (rw, both units, default 4000; 0 = no cap).
-- A MAC changed away from the 02:75:73:34:38 prefix loses the queue 6 class.
+- A MAC changed away from the 02:75:73:34:38 prefix loses the queue 6 class. ge1 (management, not in `br0`) carries the board's own MAC since feature parity step 1 (74:ac:b9:... on 48-1), so pings to the management address land in queue 0 with the floods (measured 2026-12-18: 50 pings, +48 in queue 0). Open: a system rule for the management MAC.
+- Step5e (2026-12-18, unit 0 of 48-1): 20 frames DSCP 56 to `br0`'s MAC -> queue 6; floods with DSCP 0 to 56 and IPv6 DSCP 46 -> queue 0 only; with a QoS rule (new COS) on the same VLAN, frames to `br0`'s MAC still queue 6 (before: queue 0, the QoS rule's action replaced the system rule's priority).
 
 ## What did not work
 

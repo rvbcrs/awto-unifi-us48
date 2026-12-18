@@ -68,7 +68,7 @@ MEMS = ["ING_PHYSICAL_TO_LOGICAL_PORT_NUMBER_MAPPING_TABLE", "MMU_CBPDATA0",
 MEM_FIELDS = ["PORT_TAB", "IPORT_TABLE", "ING_1588_INGRESS_CTRL", "IARB_TDM_TABLE", "MMU_ARB_TDM_TABLE", "EGR_ENABLE", "MMU_CFAP",   # all macros incl. field BP/LEN and BYTES
               "LPORT_TAB", "EGR_PRI_CNG_MAP", "ING_VLAN_TAG_ACTION_PROFILE", "EGR_VLAN_TAG_ACTION_PROFILE", "ING_VLAN_RANGE",
               "SYSTEM_CONFIG_TABLE", "STG_TAB", "EGR_VLAN_STG", "EGR_VLAN", "VLAN_PROFILE_TAB", "VLAN_PROFILE_2", "VLAN_TAB",
-              "CPU_COS_MAP", "EGR_PORT_CREDIT_RESET", "TCP_FN", "TTL_FN", "TOS_FN", "MMU_IPMC_VLAN_TBL"] + \
+              "CPU_COS_MAP", "EGR_PORT_CREDIT_RESET", "TCP_FN", "TTL_FN", "TOS_FN", "MMU_IPMC_VLAN_TBL", "DSCP_TABLE", "PORT_COS_MAP", "ING_PRI_CNG_MAP"] + \
              [f"MMU_IPMC_GROUP_TBL{n}" for n in range(6)] + \
              ["L3_DEFIP", "ING_L3_NEXT_HOP", "EGR_L3_NEXT_HOP", "INITIAL_ING_L3_NEXT_HOP", "EGR_L3_INTF", "L3_MTU_VALUES", "EGR_PERQ_XMT_COUNTERS"]   # B6i..B6n
 # Per-port counter blocks cleared in B5: registers at base + 0x100 * index (+ port or lane); checked against regdb in build().
