@@ -13,7 +13,7 @@
 | HiGig stacking: both chips one switch, cross-unit forwarding in hardware | on | `us48_cmic_xe stack=0` off | [switchdev.md](switchdev.md), #57, #201 |
 | Management: .207 on ge1 + .210 on br0, source-policy rules | on | ip-registry `us48-br0` | #205 |
 | Always contactable on any link (DHCP + static fallback, st1008f model) | plan | — | #205 |
-| L3 routing / NAT / firewall (NAT is CPU only: HR2 has no NAT) | opt | `route_nat_fw_test.py` | [route-nat-fw.md](route-nat-fw.md), #40 |
+| L3 routing / NAT / firewall (NAT is CPU only: HR2 has no NAT; debug image only) | opt | `route_nat_fw_test.py` | [route-nat-fw.md](route-nat-fw.md), #40 |
 | CPU-port meters and CoS map | on | — | [cpu-port-policy.md](cpu-port-policy.md) |
 | lldpd on every front port (tx 1 s / hold 4) | on | `S07us48-lldpd` | #198 |
 | SFP DDM + link watch (`sfpwatch`, core in awto-sfp-core) | on | `S08us48-sfpwatch` | #139 |

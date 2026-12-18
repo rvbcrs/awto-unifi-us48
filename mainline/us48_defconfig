@@ -38,9 +38,10 @@ CONFIG_ARM_APPENDED_DTB=y
 # regulator_ignore_unused: PoE ports the driver enables at probe have no consumer; the 30 s unused-regulator sweep would switch them off (#26)
 CONFIG_CMDLINE="console=ttyS0,115200 earlycon cma=8M@32M-64M regulator_ignore_unused panic=5 loglevel=5"
 CONFIG_BLK_DEV_INITRD=y
-CONFIG_RD_GZIP=y
-CONFIG_KERNEL_GZIP=y
-CONFIG_INITRAMFS_COMPRESSION_GZIP=y
+# xz once over kernel + initramfs (the initramfs uncompressed inside it) instead of gzip twice: about 2.4 MB smaller, room
+# in the 0x6F0000 update slot (scripts/build_mainline.py SLOT_BYTES)
+CONFIG_KERNEL_XZ=y
+CONFIG_INITRAMFS_COMPRESSION_NONE=y
 # Core + userspace (busybox init, dropbear: mainline/rootfs)
 CONFIG_EXPERT=y
 CONFIG_PRINTK=y
@@ -117,31 +118,9 @@ CONFIG_ETHTOOL_NETLINK=y
 CONFIG_REGULATOR=y
 CONFIG_REGULATOR_FIXED_VOLTAGE=y
 CONFIG_PSE_CONTROLLER=y
-# Route/NAT/firewall tests (docs/route-nat-fw.md): netns + nftables (nf_tables, conntrack, NAT, SW flowtable) as modules, loaded by modprobe
+# Network namespaces: the bench tests put a front port in a netns as a host (docs/route-nat-fw.md, UnifiFW MCAD 20-23)
 CONFIG_NAMESPACES=y
 CONFIG_NET_NS=y
-CONFIG_NETFILTER=y
-CONFIG_NETFILTER_ADVANCED=y
-CONFIG_NETFILTER_INGRESS=y
-CONFIG_NF_CONNTRACK=m
-CONFIG_NF_CONNTRACK_PROCFS=y
-CONFIG_NF_NAT=m
-CONFIG_NF_TABLES=m
-CONFIG_NF_TABLES_INET=y
-CONFIG_NFT_CT=m
-CONFIG_NFT_NAT=m
-CONFIG_NFT_MASQ=m
-CONFIG_NFT_LIMIT=m
-CONFIG_NFT_LOG=m
-CONFIG_NFT_REJECT=m
-CONFIG_NF_LOG_SYSLOG=m
-CONFIG_NF_FLOW_TABLE=m
-CONFIG_NF_FLOW_TABLE_INET=m
-CONFIG_NFT_FLOW_OFFLOAD=m
-# netdev ingress chains with `flags offload` -> us48_cmic_fp.c rule engine (#241); fwd = redirect, dup = mirror
-CONFIG_NF_TABLES_NETDEV=y
-CONFIG_NFT_FWD_NETDEV=m
-CONFIG_NFT_DUP_NETDEV=m
 # tc flower -> the same FP engine; trap + priority have no nft offload verb (docs/fp-offload.md)
 CONFIG_NET_SCHED=y
 CONFIG_NET_CLS_ACT=y

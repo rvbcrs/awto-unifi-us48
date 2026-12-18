@@ -1,7 +1,8 @@
 # Copper routing, NAT, firewall tests (#40)
 
 - Goal: CPU-path routing/NAT/firewall numbers with the existing loop cables, no switch-table writes. Tool: `scripts/route_nat_fw_test.py` (dry-run by default, `--apply` acts over ssh on the board).
-- Image: base `mainline/us48_defconfig` (both profiles) has network namespaces + nftables as modules; `nft` and `modprobe` are in the rootfs (below). Results: #40.
+- Image: debug profile only. `mainline/us48_debug.config` has nftables as modules (network namespaces are in the base
+  config) and the debug rootfs has `nft`; the normal image has neither, to fit the update slot. Results: #40.
 
 ## Topology
 

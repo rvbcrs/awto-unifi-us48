@@ -9,12 +9,14 @@
 - Stage: tmp/mainline/rootfs (build_mainline.py adds modules + firmware, then packs it as the initramfs).
 - Log: tmp/logs/build_rootfs.log.
 
-- nft (nftables 1.1.7, static, mini-gmp) is staged in both profiles; cached in tmp/rootfs/tools-bin/nft.
+- nft (nftables 1.1.7, static, mini-gmp): debug profile only (route/NAT/firewall tests; the kernel's nf_tables is
+  debug only too); cached in tmp/rootfs/tools-bin/nft.
 - bridge + tc (iproute2 7.3.0, static) likewise, /usr/sbin/{bridge,tc}; cached in tmp/rootfs/tools-bin/.
 - lldpd (1.0.23, static, #198) /usr/sbin/lldpd + lldpcli; S07us48-lldpd starts it.
 - sfpwatch (awto-sfp-core sfpwatch/, POSIX sh) /usr/sbin/sfpwatch + generated /etc/sfpwatch.conf; S08us48-sfpwatch starts it (#139).
-- ethtool (7.2, static, netlink via libmnl) likewise, /usr/sbin/ethtool (SFP `ethtool -m`, #21); cached in tmp/rootfs/tools-bin/ethtool.
-- snmpd (net-snmp 5.9.5.2, static mini agent: MIB-II system + IF-MIB, v1/v2c, no MIB files, no OpenSSL; #36)
+- ethtool (7.2, static, netlink via libmnl, no NIC register decoders) likewise, /usr/sbin/ethtool (SFP `ethtool -m`, #21);
+  cached in tmp/rootfs/tools-bin/ethtool.
+- snmpd (net-snmp 5.9.5.2, static mini agent: MIB-II system + IF-MIB, v1/v2c read-only, no MIB files, no OpenSSL; #36)
   /usr/sbin/snmpd; cfg-apply starts it from the controller's switch.snmp.*; cached in tmp/rootfs/tools-bin/snmpd.
 - mstpd + mstpctl (mstpd 0.2.0, static, built without autotools): RSTP for br0 in user space, /sbin/bridge-stp starts it
   when the kernel bridge turns STP on; cfg-apply sets version, priority and per-port STP from switch.stp.*; cached in
@@ -137,6 +139,36 @@ BUSYBOX_OPTS = {
     "UDHCPC": "y", "FEATURE_UDHCPC_ARPING": "y", "FEATURE_UDHCPC_SANITIZEOPT": "y",
     "UDHCPC_DEFAULT_SCRIPT": '"/usr/share/udhcpc/default.script"', "NTPD": "y", "FEATURE_NTPD_SERVER": "n",
 }
+# Applets a switch has no use for (no disks, keyboard, framebuffer, packages, mail or printers; init is busybox init,
+# daemons are started by the rc scripts): off, so the image fits the update slot. Checked against every command the
+# overlay scripts run and the bench scripts send over SSH.
+BUSYBOX_OPTS |= dict.fromkeys((
+    "DPKG", "DPKG_DEB", "RPM", "RPM2CPIO", "CPIO", "UNZIP", "BZIP2", "BUNZIP2", "BZCAT", "LZMA", "UNLZMA", "LZCAT", "XZ",
+    "UNXZ", "XZCAT", "LZOP", "UNLZOP", "LZOPCAT", "FEATURE_SEAMLESS_BZ2", "FEATURE_SEAMLESS_LZMA", "FEATURE_SEAMLESS_XZ",
+    "FEATURE_SEAMLESS_Z",
+    "SENDMAIL", "POPMAILDIR", "REFORMIME", "MAKEMIME", "LPD", "LPR", "LPQ",
+    "CONSPY", "CHVT", "DEALLOCVT", "DUMPKMAP", "FGCONSOLE", "KBD_MODE", "LOADFONT", "LOADKMAP", "OPENVT", "SETCONSOLE",
+    "SETFONT", "SETKEYCODES", "SETLOGCONS", "SHOWKEY", "FBSET", "FBSPLASH", "VLOCK", "CTTYHACK", "GETTY", "SULOGIN", "SU",
+    "FDISK", "MKDOSFS", "MKFS_VFAT", "MKE2FS", "MKFS_EXT2", "MKFS_MINIX", "FSCK", "FSCK_MINIX", "MKSWAP", "SWAPON",
+    "SWAPOFF", "HDPARM", "BLKDISCARD", "EJECT", "FATATTR", "FDFORMAT", "FDFLUSH", "FSTRIM", "FSFREEZE", "PARTPROBE",
+    "RAIDAUTORUN", "READAHEAD", "FREERAMDISK", "RESUME", "VOLNAME", "NBDCLIENT", "LOSETUP", "BLKID", "FINDFS", "CHATTR",
+    "LSATTR", "SETFATTR", "GETFATTR", "BLOCKDEV", "MT", "SETSERIAL",
+    "UBIATTACH", "UBIDETACH", "UBIMKVOL", "UBIRMVOL", "UBIRSVOL", "UBIUPDATEVOL", "UBIRENAME", "NANDDUMP", "NANDWRITE",
+    "BOOTCHARTD", "ACPID", "RTCWAKE", "RDEV", "READPROFILE", "RUN_INIT", "SWITCH_ROOT", "PIVOT_ROOT", "MAKEDEVS",
+    "CHPST", "ENVDIR", "ENVUIDGID", "RUNSV", "RUNSVDIR", "SETUIDGID", "SOFTLIMIT", "SV", "SVC", "SVLOGD", "SVOK",
+    "CROND", "CRONTAB", "START_STOP_DAEMON", "KILLALL5", "RUNLEVEL", "MDEV", "UEVENT", "SEEDRNG",
+    "DNSD", "FAKEIDENTD", "TFTPD", "TCPSVD", "UDPSVD", "FTPGET", "FTPPUT", "IFUP", "IFDOWN", "ZCIP", "SLATTACH", "CHAT",
+    "IFPLUGD", "ETHER_WAKE", "NAMEIF", "IFENSLAVE", "TUNCTL", "IPTUNNEL", "WHOIS", "PSCAN", "SSL_CLIENT", "UDHCPC6",
+    "TRACEROUTE6", "DNSDOMAINNAME", "VCONFIG",
+    "ADD_SHELL", "REMOVE_SHELL", "ADDGROUP", "ADDUSER", "DELGROUP", "DELUSER",
+    "CAL", "BEEP", "HEXEDIT", "SMEMCAP", "POWERTOP", "NMETER", "SHRED", "SHUF", "TSORT", "EXPAND", "UNEXPAND", "FOLD",
+    "DOS2UNIX", "UNIX2DOS", "UUENCODE", "UUDECODE", "BASE32", "SHA3SUM", "TTYSIZE", "RESIZE", "ASCII", "MIM", "HOSTID",
+    "LOGNAME", "MESG", "RDATE", "SCRIPTREPLAY", "LINUX32", "LINUX64", "SETARCH", "PIPE_PROGRESS", "IPCRM", "IPCS",
+    "LSUSB", "LSSCSI", "HUSH", "MAN",
+    # off in the committed config since #15/#199 (a plain defconfig turns them on)
+    "FEATURE_NTPD_CONF", "FEATURE_NTP_AUTH", "FEATURE_UDHCP_8021Q", "FEATURE_UDHCP_RFC3397", "FEATURE_WGET_AUTHENTICATION",
+    "FEATURE_WGET_FTP", "FEATURE_WGET_LONG_OPTIONS", "FEATURE_WGET_OPENSSL", "FEATURE_WGET_STATUSBAR",
+), "n")
 
 
 def log(msg: str) -> None:
@@ -280,12 +312,13 @@ def build_dropbear(jobs: int, stage: Path) -> None:
     run(["./configure", "--host=arm-linux-gnueabi", "--disable-zlib", "--disable-pam", "--disable-lastlog",
          "--disable-utmp", "--disable-utmpx", "--disable-wtmp", "--disable-wtmpx", "--disable-loginfunc",
          "--disable-pututline", "--disable-pututxline", "--enable-static", f"CC={cc}"], cwd=src)
-    run(["make", f"-j{jobs}", "PROGRAMS=dropbear dropbearkey scp dbclient", "MULTI=1", "STATIC=1"], cwd=src)
+    # scp: the bench tools copy files in with `scp -O`; no dbclient (nothing on the switch opens SSH connections)
+    run(["make", f"-j{jobs}", "PROGRAMS=dropbear dropbearkey scp", "MULTI=1", "STATIC=1"], cwd=src)
     run([f"{CROSS}strip", str(src / "dropbearmulti")])
     dst = stage / "usr/sbin"
     dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src / "dropbearmulti", dst / "dropbearmulti")
-    for name, d in (("dropbear", "usr/sbin"), ("dropbearkey", "usr/bin"), ("dbclient", "usr/bin"), ("scp", "usr/bin")):
+    for name, d in (("dropbear", "usr/sbin"), ("dropbearkey", "usr/bin"), ("scp", "usr/bin")):
         link = stage / d / name
         link.parent.mkdir(parents=True, exist_ok=True)
         link.unlink(missing_ok=True)
@@ -366,7 +399,14 @@ def build_ethtool(jobs: int, stage: Path) -> None:
              f"CC={cc}"], cwd=src, env=env)
         run(["make", f"-j{jobs}", "install"], cwd=src, env=env)
         src = unpack(ETHTOOL, WORK / "src")
-        run(["./configure", "--host=arm-linux-gnueabi", f"CC={cc}", "LDFLAGS=-static"], cwd=src, env=env)
+        # no NIC register decoders (`ethtool -d` prints hex): an empty driver table lets --gc-sections drop them, 517 KB
+        # of 822; the SFP/QSFP decoders that `ethtool -m` needs (inform-status) stay
+        c = (src / "ethtool.c").read_text()
+        c, n = re.subn(r"(\} driver_list\[\] = \{\n).*?\n(\};\n)", r"\1\2", c, count=1, flags=re.S)
+        assert n == 1, "ethtool.c: driver_list not found"
+        (src / "ethtool.c").write_text(c)
+        run(["./configure", "--host=arm-linux-gnueabi", f"CC={cc}", "CFLAGS=-ffunction-sections -fdata-sections",
+             "LDFLAGS=-static -Wl,--gc-sections"], cwd=src, env=env)
         run(["make", f"-j{jobs}", "ethtool"], cwd=src, env=env)
         run([f"{CROSS}strip", str(src / "ethtool")])
         shutil.copy2(src / "ethtool", TOOLS_BIN / "ethtool")
@@ -391,6 +431,8 @@ def build_netsnmp(jobs: int, stage: Path) -> None:
              "--with-transports=UDP", "--with-out-transports=TCP Unix TCPIPv6 UDPIPv6", "--with-mib-modules=if-mib",
              "--with-persistent-directory=/tmp/net-snmp", "--with-default-snmp-version=2", "--with-sys-contact=",
              "--with-sys-location=", "--with-logfile=none", "--without-kmem-usage",
+             # read-only v1/v2c (cfg-apply): no SET code (a SET gets no answer, not noAccess), no SNMPv3 privacy or MD5
+             "--enable-read-only", "--disable-des", "--disable-privacy", "--disable-md5",
              f"CC={CROSS}gcc", f"CFLAGS={' '.join(ARCH_FLAGS)}", "LDFLAGS=-static", f"AR={CROSS}ar", f"RANLIB={CROSS}ranlib"],
             cwd=src, env=env)
         run(["make", f"-j{jobs}", "LDFLAGS=-all-static"], cwd=src, env=env)
@@ -465,7 +507,8 @@ def build_hostapd(jobs: int, stage: Path) -> None:
         src = unpack(HOSTAPD, WORK / "src") / "hostapd"
         (src / ".config").write_text(HOSTAPD_CONFIG)
         # CFLAGS through the environment: the Makefile adds its include paths with +=, a command-line CFLAGS drops them
-        env = dict(os.environ, CFLAGS=" ".join([*ARCH_FLAGS, "-MMD"]), LDFLAGS="-static")
+        env = dict(os.environ, CFLAGS=" ".join([*ARCH_FLAGS, "-MMD", "-ffunction-sections", "-fdata-sections"]),
+                   LDFLAGS="-static -Wl,--gc-sections")
         run(["make", f"-j{jobs}", f"CC={CROSS}gcc", *progs], cwd=src, env=env)
         for n in progs:
             run([f"{CROSS}strip", str(src / n)])
@@ -602,7 +645,6 @@ def build(stage: Path, jobs: int = os.cpu_count() or 4, tools: bool = False) -> 
     ensure_toolchain(jobs)
     build_busybox(jobs, stage)
     build_dropbear(jobs, stage)
-    build_nft(jobs, stage)
     build_bridge(jobs, stage)
     build_ethtool(jobs, stage)
     (stage / "etc").mkdir(exist_ok=True)
@@ -615,6 +657,7 @@ def build(stage: Path, jobs: int = os.cpu_count() or 4, tools: bool = False) -> 
     build_loopd(stage)
     build_fw_verify(stage)
     if tools:
+        build_nft(jobs, stage)
         build_tools(jobs, stage)
     shutil.copytree(SRC / "overlay", stage, symlinks=True, dirs_exist_ok=True)
     write_conf(stage)

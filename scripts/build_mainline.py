@@ -308,8 +308,8 @@ def stage_rootfs() -> str:
     shutil.copy2(ROOT / "hwdb/firmware/us48-tsc.bin", stage / "lib/firmware/us48-tsc.bin")
     # BCM59111 PoE firmware v21 (hwdb/firmware/README.md): request_firmware() of kernel/bcm59111 with fw_load=1
     shutil.copy2(ROOT / "hwdb/firmware/bcm59111-v21.bin", stage / "lib/firmware/bcm59111-v21.bin")
-    # Rewrite images (poe-fw/, docs/poe-fw-rewrite.md): staged for bench loads via the driver's fw_override
-    for fwf in sorted((ROOT / "hwdb/firmware").glob("bcm59111-awto*.bin")):
+    # Rewrite images (poe-fw/, docs/poe-fw-rewrite.md): bench loads via the driver's fw_override, debug image only
+    for fwf in sorted((ROOT / "hwdb/firmware").glob("bcm59111-awto*.bin")) if PROFILE == "debug" else ():
         shutil.copy2(fwf, stage / "lib/firmware" / fwf.name)
     ov = ROOT / "tmp/poe-fw-override"	# bench only (untracked): "PoE-NN=<file>" for S15us48-poe
     if ov.exists():
@@ -371,6 +371,7 @@ MODULES = [("kernel/us48-pci", ["us48_pci.ko"]), ("kernel/us48-a2", ["us48_a2.ko
            ("kernel/bcm59111", ["bcm59111.ko"]), ("kernel/us48-pvtmon", ["us48_pvtmon.ko"]),
            ("kernel/us48-fan", ["us48_fan.ko"]),
            ("kernel/us48-idm-reset", ["us48_idm_reset.ko"])]
+DEBUG_ONLY_MODULES = {"us48_bustest.ko"}  # debugfs harness (docs/pcie-harness.md): the normal kernel has no debugfs
 
 
 def intree_modules() -> list:
@@ -420,7 +421,7 @@ def build_modules(jobs: int, stage: bool = True) -> None:
         extra.append(str(mod / "Module.symvers"))
         for ko in kos:
             log(f"{ko} ({(mod / ko).stat().st_size} B)")
-            if stage:
+            if stage and (PROFILE == "debug" or ko not in DEBUG_ONLY_MODULES):
                 dst = STAGE / "lib/modules" / (BUILD / "include/config/kernel.release").read_text().strip()
                 dst.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(mod / ko, dst / ko)

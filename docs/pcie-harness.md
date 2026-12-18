@@ -47,7 +47,7 @@ SRAM content is saved before and restored after each test. The a2 test firmware 
 - Not built: unit 1 CMIC packet DMA -> host throughput (no internal loopback in `us48_cmic_xe`; `driver-internals.md` mentions loopback only for the PHY). Skipped.
 
 ## Run
-Image: `python3 scripts/build_mainline.py` stages `us48_bustest.ko`, `us48_a2.ko`, `us48_pci.ko` into `/lib/us48/` and `us48-a2-bustest*.elf` into `/lib/firmware/` of the initramfs. `us48-net` loads `us48_pci`; the harness `insmod`s `us48_a2`, `us48_bustest`, stops/clears/starts the remoteproc.
+Image (debug profile: `us48_bustest.ko` needs debugfs, so the normal image leaves it out): `python3 scripts/build_mainline.py` stages `us48_bustest.ko`, `us48_a2.ko`, `us48_pci.ko` into `/lib/us48/` and `us48-a2-bustest*.elf` into `/lib/firmware/` of the initramfs. `us48-net` loads `us48_pci`; the harness `insmod`s `us48_a2`, `us48_bustest`, stops/clears/starts the remoteproc.
 
     python3 scripts/pcie_harness.py smoke                  # ~10 s, pass/fail table, writes tmp/logs/pcie_smoke.json
     python3 scripts/pcie_harness.py soak --hours 8         # runs smoke first, aborts if it fails
