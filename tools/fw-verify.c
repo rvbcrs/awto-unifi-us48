@@ -2,8 +2,9 @@
 /*
  * fw-verify: check an Ed25519 signature (TweetNaCl, public domain, tools/tweetnacl/).
  *
- *   fw-verify PUBKEY FILE SIG   PUBKEY: file with 64 hex digits, SIG: file with 128 hex digits (whitespace ignored)
- *                               exit 0 = valid signature, 1 = invalid, 2 = usage or read error
+ *   fw-verify PUBKEY FILE SIG   PUBKEY: file with 1 to 8 keys of 64 hex digits, one per line (the release key, then
+ *                               successor keys); SIG: file with 128 hex digits (whitespace ignored). A signature by
+ *                               any of the keys is valid. exit 0 = valid signature, 1 = invalid, 2 = usage or read error
  *   fw-verify -T                selftest (RFC 8032 test vector 2)
  *
  * fw-update uses it for the signed update manifest; the image is bound to the manifest by its sha256.
@@ -56,6 +57,27 @@ static int unhex(const unsigned char *s, size_t len, unsigned char *out, size_t 
 	return k == n && hi < 0 ? 0 : -1;
 }
 
+#define MAXKEYS 8
+
+static int unkeys(const unsigned char *s, size_t len, unsigned char pk[MAXKEYS][32])	/* number of keys, -1 = bad */
+{
+	size_t i = 0, j;
+	int k = 0;
+
+	while (i < len) {
+		if (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t') {
+			i++;
+			continue;
+		}
+		for (j = i; j < len && s[j] != ' ' && s[j] != '\n' && s[j] != '\r' && s[j] != '\t'; j++)
+			;
+		if (k == MAXKEYS || unhex(s + i, j - i, pk[k++], 32))
+			return -1;
+		i = j;
+	}
+	return k ? k : -1;
+}
+
 static int verify(const unsigned char pk[32], const unsigned char sig[64], const unsigned char *msg, size_t len)
 {
 	unsigned char *sm = malloc(len + 64), *m = malloc(len + 64);
@@ -89,23 +111,24 @@ static int selftest(void)
 
 int main(int argc, char **argv)
 {
-	unsigned char pk[32], sig[64], *b, *msg;
+	unsigned char pk[MAXKEYS][32], sig[64], *b, *msg;
 	size_t n, len;
-	int ok;
+	int ok = 0, keys, i;
 
 	if (argc == 2 && !strcmp(argv[1], "-T"))
 		return selftest();
 	if (argc != 4)
 		return fputs("usage: fw-verify PUBKEY FILE SIG | -T\n", stderr), 2;
-	if (!(b = slurp(argv[1], &n, 4096)) || unhex(b, n, pk, 32))
-		return free(b), fprintf(stderr, "fw-verify: %s: not 64 hex digits\n", argv[1]), 2;
+	if (!(b = slurp(argv[1], &n, 4096)) || (keys = unkeys(b, n, pk)) < 0)
+		return free(b), fprintf(stderr, "fw-verify: %s: not 1 to %d keys of 64 hex digits\n", argv[1], MAXKEYS), 2;
 	free(b);
 	if (!(b = slurp(argv[3], &n, 4096)) || unhex(b, n, sig, 64))
 		return free(b), fprintf(stderr, "fw-verify: %s: not 128 hex digits\n", argv[3]), 2;
 	free(b);
 	if (!(msg = slurp(argv[2], &len, 1 << 20)))
 		return fprintf(stderr, "fw-verify: %s: cannot read (max 1 MiB)\n", argv[2]), 2;
-	ok = verify(pk, sig, msg, len);
+	for (i = 0; i < keys && !ok; i++)
+		ok = verify(pk[i], sig, msg, len);
 	free(msg);
 	if (!ok)
 		fprintf(stderr, "fw-verify: %s: bad signature\n", argv[2]);
