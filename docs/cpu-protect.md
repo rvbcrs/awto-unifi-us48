@@ -11,13 +11,15 @@ Keep the A9 and its management traffic alive while floods reach the CPU port. Co
 |---|---|---|
 | 01:80:c2:00:00:0x | 7 | link-local control: STP, LACP, 802.1X, LLDP |
 | 02:75:73:34:38:xx | 6 | the driver's own MACs (ports, bridges): host traffic |
-| anything else (mask 0) | 0 | floods: broadcast, unknown unicast/multicast copies, whatever their DSCP or 802.1p |
+| a port's MAC outside that prefix, from that port only | 6 | index 2 + lport, written on a MAC change (`us48_fp_host_mac`): ge1 carries the board MAC (`S04us48-net`) |
+| anything else (mask 0), index 63 | 0 | floods: broadcast, unknown unicast/multicast copies, whatever their DSCP or 802.1p |
 
 - CPU port (MMU port 0) scheduler: strict priority (`XQCOSARBSEL.COSARB` 0; was WRR 2).
 - Queue 0 cap: `PKTMAXBUCKETCONFIG[0]` pps + burst 256 (= RX ring), `PKTSHAPECONFIG.ENABLE` 1; SDK `hurricane2/cosq.c` sequence.
 - Module param `us48_cmic.cpu_flood_pps` (rw, both units, default 4000; 0 = no cap).
-- A MAC changed away from the 02:75:73:34:38 prefix loses the queue 6 class. ge1 (management, not in `br0`) carries the board's own MAC since feature parity step 1 (74:ac:b9:... on 48-1), so pings to the management address land in queue 0 with the floods (measured 2026-12-18: 50 pings, +48 in queue 0). Open: a system rule for the management MAC.
+- A port MAC outside the 02:75:73:34:38 prefix gets its own queue 6 rule, keyed on DMAC and ingress port: a flood to the same MAC through another port stays in queue 0. Before this rule ge1 (management, not in `br0`, the board's own MAC since feature parity step 1) put host traffic in queue 0 with the floods (step5e: 50 pings, +48 in queue 0). A MAC set back into the prefix clears the rule; a unit remove clears all system entries and the stored MACs.
 - Step5e (2026-12-18, unit 0 of 48-1): 20 frames DSCP 56 to `br0`'s MAC -> queue 6; floods with DSCP 0 to 56 and IPv6 DSCP 46 -> queue 0 only; with a QoS rule (new COS) on the same VLAN, frames to `br0`'s MAC still queue 6 (before: queue 0, the QoS rule's action replaced the system rule's priority).
+- Step5f (2026-12-18, unit 0 of 48-1): ge1 rule at index 4 (lport 2), CPU queue 6. 50 pings from the LAN to ge1: rule counter +70 and queue 6 +70 against +21 / +21 in 12 s idle (ssh, inform). 20 frames to ge1's MAC sent into ge16: queue 0, queue 6 +0. ge17 MAC set to 02:11:22:33:44:55 (port down; a live change returns EBUSY): index 20 written; set back: cleared. dscp2 (floods queue 0 only, COS per DSCP) and the p14 ACL test unchanged from step5e.
 
 ## What did not work
 

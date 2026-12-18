@@ -294,6 +294,7 @@ void us48_zc_unit_exit(struct us48_cmic *u);		/* start of remove: flows of the u
 /* Ingress FP offload of per-port flower rules (us48_cmic_fp.c, #241); ndo_setup_tc = us48_setup_tc (FT -> zc). */
 int us48_setup_tc(struct net_device *nd, enum tc_setup_type type, void *type_data);
 void us48_fp_unit_exit(struct us48_cmic *u);
+void us48_fp_host_mac(struct us48_port *p);		/* after a MAC change: CPU queue 6 rule if outside the prefix */
 int us48_fp_sys_init(struct us48_cmic *u);		/* system slice: CPU queue classes (us48_cmic_cpuq.c) */		/* start of remove: the unit's rules out of the hardware */
 void us48_fp_port_gone(struct us48_port *p);		/* NETDEV_UNREGISTER of a port (incl. netns move) */
 /* Port mirroring (us48_cmic_sw.c), from tc matchall + mirred mirror in us48_cmic_fp.c; caller holds fp_mutex. */

@@ -26,6 +26,8 @@
 							 * BCM53344, 2026-12-18; SDK feature.c says field_slice_size128) */
 #define FP_NSLICE		3			/* user rule slices: 0 = IPv4, 1 = MAC, 2 = QoS */
 #define FP_SYS_SLICE		3			/* driver rules: CPU queue classes (us48_cmic_cpuq.c) */
+#define FP_SYS_HOST		2			/* system slice index + lport: that port's MAC if outside the us48 prefix */
+#define FP_SYS_ANY		(FP_CAP - 1)		/* system slice index of the catch-all, after everything else */
 /* Logical -> physical slice. A higher physical slice wins conflicting actions: user rules beat the system defaults. */
 #define FP_PHYS(s)		((s) == FP_SYS_SLICE ? 0 : (s) + 1)
 
@@ -112,6 +114,7 @@ struct fp_unit {
 	struct list_head rules[FP_NSLICE];
 	DECLARE_BITMAP(ctr_used, FP_ENT * FP_NSLICE);
 	int n[FP_NSLICE];		/* entries in use */
+	u8 host[32][ETH_ALEN];		/* by lport: the port's MAC if outside the us48 prefix, else zero */
 };
 
 static struct fp_unit fp_u[2];		/* by modid */
@@ -818,36 +821,74 @@ void us48_fp_port_gone(struct us48_port *p)
 /*
  * System slice: CPU queue by DMAC on every port (docs/cpu-protect.md). Lowest index wins. The CPU queue is set as such
  * (CHANGE_CPU_COS), not as internal priority: that follows DSCP and 802.1p since the stock QoS trust, and a frame
- * marked 7 would otherwise reach CPU queue 7 past the queue 0 cap. The last rule keeps everything else in queue 0.
+ * marked 7 would otherwise reach CPU queue 7 past the queue 0 cap. Then one rule per port whose MAC is outside the
+ * prefix (FP_SYS_HOST), and last a rule that keeps everything else in queue 0 (FP_SYS_ANY).
  */
-static const struct { u64 dmac, mask; u8 pri; } fp_sys[] = {
+static const struct { u64 dmac, mask; u8 pri; } fp_sys[FP_SYS_HOST] = {
 	{ 0x0180c2000000ULL, 0xfffffffffff0ULL, 7 },	/* link-local control: STP, LACP, 802.1X, LLDP */
 	{ 0x027573343800ULL, 0xffffffffff00ULL, 6 },	/* the driver's own MACs (us48 prefix): host traffic */
-	{ 0, 0, 0 },					/* anything else: floods, whatever its DSCP or 802.1p */
 };
+
+/* System rule i: DMAC (and ingress port lport if >= 0) -> CPU queue. */
+static int fp_sys_put(struct us48_cmic *u, int i, u64 dmac, u64 mask, int lport, u8 queue)
+{
+	u32 t[TCAM_W] = {}, pol[POL_W] = {};
+
+	kput(t, Q_DMAC, 48, dmac, mask);
+	if (lport >= 0)
+		kput(t, Q_SRCPORT, 15, (u->modid & 0xff) << 6 | lport, 0x7fff);
+	dm_to_xy(t, 2, 236, 234);
+	bput(t, 0, 2, 3);
+	bput(pol, P_CH_CPU_COS, 1, 1);
+	bput(pol, P_CPU_COS, 6, queue);
+	bput(pol, P_CTR_MODE, 3, 1);
+	bput(pol, P_CTR_IDX, 7, i);
+	pol_parity(pol);
+	return fp_write(u, FP_SYS_SLICE, i, t, pol);
+}
 
 int us48_fp_sys_init(struct us48_cmic *u)
 {
-	u32 t[TCAM_W], pol[POL_W];
+	struct fp_unit *f = &fp_u[u->modid];
 	int i, ret;
 
 	mutex_lock(&fp_mutex);
 	ret = fp_unit_setup(u);
-	for (i = 0; !ret && i < ARRAY_SIZE(fp_sys); i++) {
-		memset(t, 0, sizeof(t));
-		memset(pol, 0, sizeof(pol));
-		kput(t, Q_DMAC, 48, fp_sys[i].dmac, fp_sys[i].mask);
-		dm_to_xy(t, 2, 236, 234);
-		bput(t, 0, 2, 3);
-		bput(pol, P_CH_CPU_COS, 1, 1);
-		bput(pol, P_CPU_COS, 6, fp_sys[i].pri);
-		bput(pol, P_CTR_MODE, 3, 1);
-		bput(pol, P_CTR_IDX, 7, i);
-		pol_parity(pol);
-		ret = fp_write(u, FP_SYS_SLICE, i, t, pol);
-	}
+	for (i = 0; !ret && i < ARRAY_SIZE(fp_sys); i++)
+		ret = fp_sys_put(u, i, fp_sys[i].dmac, fp_sys[i].mask, -1, fp_sys[i].pri);
+	for (i = 0; !ret && i < ARRAY_SIZE(f->host); i++)
+		if (!is_zero_ether_addr(f->host[i]))
+			ret = fp_sys_put(u, FP_SYS_HOST + i, ether_addr_to_u64(f->host[i]), ~0ULL >> 16, i, 6);
+	if (!ret)
+		ret = fp_sys_put(u, FP_SYS_ANY, 0, 0, -1, 0);	/* anything else: floods, whatever their DSCP or 802.1p */
 	mutex_unlock(&fp_mutex);
 	return ret;
+}
+
+/*
+ * After a MAC change: a port MAC outside the us48 prefix (ge1 carries the board's MAC, S04us48-net) gets its own CPU
+ * queue 6 rule, for frames that enter through that port only: a flood to the same MAC on another port stays in queue 0.
+ */
+void us48_fp_host_mac(struct us48_port *p)
+{
+	struct us48_cmic *u = p->u;
+	struct fp_unit *f = &fp_u[u->modid];
+	u64 mac = ether_addr_to_u64(p->ndev->dev_addr);
+	int lp = p->cfg->lport, ret = 0;
+	bool extra = (mac & fp_sys[1].mask) != fp_sys[1].dmac;
+
+	if (lp >= ARRAY_SIZE(f->host))
+		return;
+	mutex_lock(&fp_mutex);
+	if (extra)
+		ether_addr_copy(f->host[lp], p->ndev->dev_addr);
+	else
+		eth_zero_addr(f->host[lp]);
+	if (f->ready)
+		ret = extra ? fp_sys_put(u, FP_SYS_HOST + lp, mac, ~0ULL >> 16, lp, 6) : fp_clear(u, FP_SYS_SLICE, FP_SYS_HOST + lp);
+	mutex_unlock(&fp_mutex);
+	if (ret)
+		netdev_warn(p->ndev, "cpu protect: no CPU queue 6 rule for %pM (%d)\n", p->ndev->dev_addr, ret);
 }
 
 /* Start of unit remove: its rules out of the hardware; the slice setup is redone at the next bind. */
@@ -857,8 +898,9 @@ void us48_fp_unit_exit(struct us48_cmic *u)
 
 	mutex_lock(&fp_mutex);
 	fp_flush(u, NULL, NULL);
-	for (i = 0; i < ARRAY_SIZE(fp_sys); i++)
+	for (i = 0; i < FP_CAP; i++)
 		fp_clear(u, FP_SYS_SLICE, i);
+	memset(fp_u[u->modid].host, 0, sizeof(fp_u[u->modid].host));
 	fp_u[u->modid].ready = false;
 	mutex_unlock(&fp_mutex);
 }

@@ -1632,6 +1632,8 @@ static int us48_set_mac(struct net_device *nd, void *a)
 	ret = eth_mac_addr(nd, a);
 	if (!ret && p->open && l2_op_cpu(p, 0x24))
 		netdev_warn(nd, "L2 insert for %pM failed\n", nd->dev_addr);
+	if (!ret)
+		us48_fp_host_mac(p);
 	return ret;
 }
 
