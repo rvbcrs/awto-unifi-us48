@@ -81,6 +81,8 @@ struct fld {
 #define L2U_WORDS		6
 /* CML_FLAGS 8 = hardware learn + forward (SDK bcm/esw/trx/port.c _bcm_trx_port_cml_flags2hw; #57 learn run) */
 #define CML_LEARN		8
+/* CML_FLAGS 3 = no forward + copy to the CPU, no learning: SDK auth.c BCM_AUTH_MODE_AUTH (EAPOL and MAB frames reach the CPU) */
+#define CML_LOCKED		3
 #define BPDU_MAC		0x0180c2000000ULL
 #define LOOP_MAC		0x0900090913a6ULL	/* tools/loopd.c DST */
 
@@ -443,8 +445,11 @@ static int vid_set(struct us48_port *p, u16 vid, bool on, bool untag)
 	int lp = p->cfg->lport, others = vid_users(u, vid, p), ret = 0;
 	u32 e[4], g[3];
 
-	if (on && !others)
-		ret = avlan_get(u, p->br, vid);
+	if (on && !others) {	/* first member, unless p is in it already: a flag change (tagged <-> untagged, PVID) */
+		ret = mrd(u, BLK_IPIPE, VLAN_TAB(vid), e, 4);
+		if (!ret && !(ent_get(e, VT_VALID) && ent_get(e, FLD(lp, 1))))
+			ret = avlan_get(u, p->br, vid);
+	}
 	ret = ret ?: mrd(u, BLK_IPIPE, VLAN_TAB(vid), e, 4) ?: mrd(u, BLK_EPIPE, EGR_VLAN(vid), g, 3);
 	if (ret || (!on && !ent_get(e, VT_VALID)))
 		return ret;
@@ -469,7 +474,7 @@ static u16 hw_vid(struct us48_port *p)
 
 static u8 hw_cml(struct us48_port *p)
 {
-	return p->learning ? CML_LEARN : 0;
+	return p->locked ? CML_LOCKED : p->learning ? CML_LEARN : 0;
 }
 
 static u8 br_stg(struct us48_br *b)
@@ -1853,6 +1858,7 @@ static int sw_join(struct us48_port *p, struct net_device *br, struct netlink_ex
 	}
 	p->stp = BR_STATE_DISABLED;	/* new bridge port: state disabled, BR_LEARNING on (net/bridge/br_if.c new_nbp) */
 	p->learning = true;
+	p->locked = false;
 	b->members |= BIT(p->cfg->lport);
 	p->br = b;
 	ret = hw_join(p, b);
@@ -1870,6 +1876,7 @@ static int sw_join(struct us48_port *p, struct net_device *br, struct netlink_ex
 
 		p->learning = br_port_flag_is_set(bp, BR_LEARNING);
 		p->isolated = br_port_flag_is_set(bp, BR_ISOLATED);
+		p->locked = br_port_flag_is_set(bp, BR_PORT_LOCKED);
 		ret = port_tab(u, p->cfg->lport, hw_vid(p), hw_cml(p)) ?: sw_stp_set(p, br_port_get_stp_state(bp)) ?:
 		      (p->isolated ? isolation_sync() : 0);
 		if (ret)
@@ -2023,15 +2030,19 @@ static int sw_stp_set(struct us48_port *p, u8 state)
 	return 0;
 }
 
-/* BR_LEARNING and BR_ISOLATED are offloaded: a change of another flag that differs from what the ASIC does (flood on,
- * the rest off) is refused. */
+/*
+ * BR_LEARNING, BR_ISOLATED, BR_PORT_LOCKED and BR_PORT_MAB are offloaded: a change of another flag that differs from
+ * what the ASIC does (flood on, the rest off) is refused. A locked port forwards only frames from source MACs the
+ * bridge has on it (802.1X: authorized entries, static in the L2 table); the others go to the CPU, where the bridge
+ * drops them or, with MAB, adds a locked entry for the authenticator (Documentation/networking/bridge.rst).
+ */
 static int sw_pre_flags(const struct switchdev_brport_flags *f, struct netlink_ext_ack *extack)
 {
 	const unsigned long on = BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD;
-	unsigned long m = f->mask & ~(BR_LEARNING | BR_ISOLATED);
+	unsigned long m = f->mask & ~(BR_LEARNING | BR_ISOLATED | BR_PORT_LOCKED | BR_PORT_MAB);
 
 	if ((m & on & ~f->val) || (m & ~on & f->val)) {
-		NL_SET_ERR_MSG_MOD(extack, "only the learning and isolated flags are offloaded (the ASIC always floods)");
+		NL_SET_ERR_MSG_MOD(extack, "only the learning, isolated, locked and mab flags are offloaded (the ASIC always floods)");
 		return -EINVAL;
 	}
 	return 0;
@@ -2068,12 +2079,17 @@ static int sw_attr_set(struct net_device *dev, const void *ctx, const struct swi
 			if (ret)
 				return ret;
 		}
-		if (!(attr->u.brport_flags.mask & BR_LEARNING))
+		if (!(attr->u.brport_flags.mask & (BR_LEARNING | BR_PORT_LOCKED)))
 			return 0;
-		p->learning = !!(attr->u.brport_flags.val & BR_LEARNING);
-		if (!p->learning)
-			port_flush(p, p->br, false);
-		return port_tab(p->u, p->cfg->lport, hw_vid(p), hw_cml(p));
+		if (attr->u.brport_flags.mask & BR_LEARNING)
+			p->learning = !!(attr->u.brport_flags.val & BR_LEARNING);
+		if (attr->u.brport_flags.mask & BR_PORT_LOCKED)
+			p->locked = !!(attr->u.brport_flags.val & BR_PORT_LOCKED);
+		/* CML first, then the flush: an entry learned in between would stay and pass a locked port */
+		ret = port_tab(p->u, p->cfg->lport, hw_vid(p), hw_cml(p));
+		if (!ret && (!p->learning || p->locked))
+			port_flush(p, p->br, false);	/* dynamic entries only: authorized (static) ones stay */
+		return ret;
 	case SWITCHDEV_ATTR_ID_BRIDGE_AGEING_TIME:
 		age_set(p->u, attr->u.ageing_time);
 		return 0;
@@ -2735,19 +2751,49 @@ skip:
 	return 0;
 }
 
-/* Default entries (uc/mc lists, as without the op), then the ASIC's entries for an offloaded port: one L2X walk per port. */
+static int l2snap_add(struct us48_cmic *u, int idx, u32 *e, void *arg)
+{
+	memcpy(&u->l2snap[4 * u->l2snap_n++], e, 4 * sizeof(u32));
+	return 0;
+}
+
+static DEFINE_MUTEX(l2snap_mutex);
+
+/*
+ * Default entries (uc/mc lists, as without the op), then the ASIC's entries for an offloaded port. One L2X walk
+ * (16384 S-channel reads) per netlink dump, shared by its ports: one walk per port made `bridge fdb show` take ~5 s of
+ * CPU on 23 bridge ports (inform-status runs it every inform).
+ */
 int us48_sw_fdb_dump(struct sk_buff *skb, struct netlink_callback *cb, struct net_device *dev,
 		     struct net_device *filter_dev, int *idx)
 {
 	struct us48_port *p = netdev_priv(dev);
+	struct us48_cmic *u = p->u;
 	struct dump_arg d = { .p = p, .skb = skb, .cb = cb };
-	int ret = ndo_dflt_fdb_dump(skb, cb, dev, filter_dev, idx);
+	u32 pid = NETLINK_CB(cb->skb).portid, seq = cb->nlh->nlmsg_seq;
+	int i, ret = ndo_dflt_fdb_dump(skb, cb, dev, filter_dev, idx);
 
 	if (ret || !p->br)
 		return ret;
+	mutex_lock(&l2snap_mutex);
+	if (!u->l2snap) {
+		u->l2snap = kvcalloc(L2X_ENTRIES * 4, sizeof(u32), GFP_KERNEL);
+		u->l2snap_n = -1;
+	}
+	ret = u->l2snap ? 0 : -ENOMEM;
+	if (!ret && (u->l2snap_pid != pid || u->l2snap_seq != seq || u->l2snap_n < 0)) {
+		u->l2snap_n = 0;
+		ret = l2x_walk(u, l2snap_add, NULL);
+		u->l2snap_pid = pid;
+		u->l2snap_seq = seq;
+		if (ret)
+			u->l2snap_n = -1;	/* incomplete: walk again */
+	}
 	d.idx = *idx;
-	ret = l2x_walk(p->u, dump_one, &d);
+	for (i = 0; !ret && i < u->l2snap_n; i++)
+		ret = dump_one(u, i, &u->l2snap[4 * i], &d);
 	*idx = d.idx;
+	mutex_unlock(&l2snap_mutex);
 	return ret;
 }
 
@@ -2782,6 +2828,8 @@ void us48_sw_unit_exit(struct us48_cmic *u)
 	cancel_delayed_work_sync(&u->l2mod);
 	cancel_work_sync(&u->vflush_work);
 	kvfree(u->l2shadow);
+	kvfree(u->l2snap);
+	u->l2snap = NULL;
 	kvfree(u->l2buf);
 	kvfree(u->l2pop);
 	u->l2shadow = NULL;

@@ -167,6 +167,7 @@ struct us48_port {
 	struct us48_lag *lag;		/* trunk group of the bond the port is in (us48_cmic_sw.c), NULL = none; rtnl */
 	u8 stp;				/* BR_STATE_* of the port in br */
 	bool learning;			/* BR_LEARNING: PORT_TAB CML 8 while in br */
+	bool locked;			/* BR_PORT_LOCKED (802.1X): PORT_TAB CML 3 while in br, unknown SA to the CPU only */
 	bool isolated;			/* BR_ISOLATED while in br: EGR_MASK (us48_cmic_sw.c isolation_sync); rtnl */
 	unsigned long mir_cookie[2];	/* tc matchall mirror with this port as source, [0] ingress [1] egress; 0 = none */
 	u16 rx_vid;			/* VLAN tag stripped on RX: vid, br->vid while bridged, none (0xffff) VLAN-aware */
@@ -253,6 +254,9 @@ struct us48_cmic {
 	struct delayed_work l2mod;	/* L2_MOD_FIFO drain -> bridge FDB (us48_cmic_sw.c), runs while a bridge exists */
 	struct us48_l2rec *l2shadow;	/* L2X_ENTRIES: entries reported to the bridge; rtnl */
 	u32 *l2buf;			/* one resync chunk of raw L2X entries */
+	u32 *l2snap;			/* fdb dump: the valid L2X entries, 4 words each, read once per dump (us48_sw_fdb_dump) */
+	int l2snap_n;
+	u32 l2snap_pid, l2snap_seq;	/* the netlink dump l2snap belongs to */
 	u32 *l2pop;			/* popped L2_MOD_FIFO entries */
 	unsigned long l2resync_at;	/* jiffies: earliest next overflow resync */
 	unsigned long l2check_at;	/* jiffies: next consistency walk */

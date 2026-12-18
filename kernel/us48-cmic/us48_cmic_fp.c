@@ -83,7 +83,8 @@ struct fp_bind {
 /*
  * One match + actions in hardware for the ports in lports (same unit), one HW counter. Identical tc rules of several
  * ports (same prio, key and actions; no other rule of that prio in the slice, so each port's order holds) share it:
- * its entries cover lports with aligned SrcPort blocks (fp_cover), ge2..ge24 in 5 entries instead of 23.
+ * its entries cover lports with aligned SrcPort blocks (fp_cover), ge2..ge24 in 5 entries instead of 23, or in 1 entry
+ * behind the slice's shield (fp_layout).
  */
 struct fp_rule {
 	struct list_head node;		/* slice list, TCAM order */
@@ -94,7 +95,8 @@ struct fp_rule {
 	u8 ctr;				/* counter within the slice, even, < 2 * FP_CAP */
 	u8 nent, nnent;			/* entries in hardware / after fp_layout */
 	int idx, nidx;			/* first entry in hardware (-1: none) / after fp_layout */
-	bool dirty;
+	u32 cov, ncov;			/* lports its entries cover in hardware / after fp_layout: lports, or plus the shield */
+	bool dirty, skip;		/* skip: the shield, entries without action or counter */
 	u32 dm[TCAM_W], pol[POL_W];	/* key + mask (not X/Y) without SrcPort; policy without counter */
 };
 
@@ -112,6 +114,7 @@ struct fp_memb {
 struct fp_unit {
 	bool ready;
 	struct list_head rules[FP_NSLICE];
+	struct fp_rule shield[FP_NSLICE];	/* first entries of the slice: lports without a rule there, no action */
 	DECLARE_BITMAP(ctr_used, FP_ENT * FP_NSLICE);
 	int n[FP_NSLICE];		/* entries in use */
 	u8 host[32][ETH_ALEN];		/* by lport: the port's MAC if outside the us48 prefix, else zero */
@@ -219,6 +222,8 @@ static int fp_unit_setup(struct us48_cmic *u)
 		return ret;
 	for (s = 0; s < FP_NSLICE; s++)
 		INIT_LIST_HEAD(&f->rules[s]);
+	for (s = 0; s < FP_NSLICE; s++)
+		f->shield[s] = (struct fp_rule){ .slice = s, .skip = true };
 	f->ready = true;
 	dev_info(u->dev, "fp: slices keyed: 0 system, 1 IPv4, 2 MAC, 3 QoS\n");
 	return 0;
@@ -272,11 +277,13 @@ static int fp_write_rule(struct us48_cmic *u, struct fp_rule *r)
 {
 	u32 t[TCAM_W], pol[POL_W];
 	u8 val[16], msk[16];
-	int k, n = fp_cover(r->lports, val, msk), ret = 0;
+	int k, n = r->ncov ? fp_cover(r->ncov, val, msk) : 0, ret = 0;
 
 	memcpy(pol, r->pol, sizeof(pol));
-	bput(pol, P_CTR_MODE, 3, 1 + (r->ctr & 1));
-	bput(pol, P_CTR_IDX, 7, r->ctr >> 1);
+	if (!r->skip) {
+		bput(pol, P_CTR_MODE, 3, 1 + (r->ctr & 1));
+		bput(pol, P_CTR_IDX, 7, r->ctr >> 1);
+	}
 	pol_parity(pol);
 	for (k = 0; k < n && !ret; k++) {
 		memcpy(t, r->dm, sizeof(t));
@@ -288,42 +295,101 @@ static int fp_write_rule(struct us48_cmic *u, struct fp_rule *r)
 	if (!ret) {
 		r->idx = r->nidx;
 		r->nent = r->nnent;
+		r->cov = r->ncov;
 		r->dirty = false;
 	}
 	return ret;
 }
 
-/*
- * Slice laid out again in list order, fp_cover entries per rule; rules that moved or changed are written. -ENOSPC
- * (nothing written) past FP_CAP. Rules that move up or keep their entries go first-to-last, the others last-to-first:
- * a rule overwrites only entries already moved or freed, so every rule stays in hardware throughout.
- */
-static int fp_layout(struct us48_cmic *u, int slice)
+/* Entries with shield sh first and rules widened by wide where that takes fewer: nidx, nnent, ncov set; total back. */
+static int fp_plan(struct fp_unit *f, int slice, u32 sh, u32 wide)
 {
-	struct fp_unit *f = &fp_u[u->modid];
+	struct fp_rule *h = &f->shield[slice], *r;
 	u8 val[16], msk[16];
-	struct fp_rule *r;
-	int n = 0, ret = 0;
+	int n, e, w;
 
+	h->nidx = 0;
+	h->ncov = sh;
+	h->nnent = sh ? fp_cover(sh, val, msk) : 0;
+	n = h->nnent;
 	list_for_each_entry(r, &f->rules[slice], node) {
+		e = fp_cover(r->lports, val, msk);
+		w = wide ? fp_cover(r->lports | wide, val, msk) : e;
+		r->ncov = w < e ? r->lports | wide : r->lports;
+		r->nnent = min(e, w);
 		r->nidx = n;
-		r->nnent = fp_cover(r->lports, val, msk);
-		r->dirty |= r->nidx != r->idx || r->nnent != r->nent;
 		n += r->nnent;
 	}
+	return n;
+}
+
+static bool fp_moves_up(struct fp_rule *r)
+{
+	return r->dirty && (r->nidx < r->idx || (r->nidx == r->idx && r->nnent <= r->nent));
+}
+
+/*
+ * Plan written: rules that moved or changed. -ENOSPC (nothing written) past FP_CAP. Rules that move up or keep their
+ * entries go first-to-last, the others last-to-first: a rule overwrites only entries already moved or freed, so every
+ * rule stays in hardware throughout. The shield goes first in both passes' order.
+ */
+static int fp_place(struct us48_cmic *u, int slice, u32 sh, u32 wide)
+{
+	struct fp_unit *f = &fp_u[u->modid];
+	struct fp_rule *h = &f->shield[slice], *r;
+	int n = fp_plan(f, slice, sh, wide), ret = 0;
+
 	if (n > FP_CAP)
 		return -ENOSPC;
+	h->dirty |= h->nidx != h->idx || h->nnent != h->nent || h->ncov != h->cov;
 	list_for_each_entry(r, &f->rules[slice], node)
-		if (!ret && r->dirty && (r->nidx < r->idx || (r->nidx == r->idx && r->nnent <= r->nent)))
+		r->dirty |= r->nidx != r->idx || r->nnent != r->nent || r->ncov != r->cov;
+	if (fp_moves_up(h))
+		ret = fp_write_rule(u, h);
+	list_for_each_entry(r, &f->rules[slice], node)
+		if (!ret && fp_moves_up(r))
 			ret = fp_write_rule(u, r);
 	list_for_each_entry_reverse(r, &f->rules[slice], node)
 		if (!ret && r->dirty)
 			ret = fp_write_rule(u, r);
+	if (!ret && h->dirty)
+		ret = fp_write_rule(u, h);
 	for (; !ret && f->n[slice] > n; f->n[slice]--)
 		ret = fp_clear(u, slice, f->n[slice] - 1);
 	if (!ret)
 		f->n[slice] = n;
 	return ret;
+}
+
+/*
+ * Slice laid out again in list order. IPBM is ignored on BCM53344 (#241), so a rule matches ports by SrcPort blocks.
+ * The shield: first entries without action for every lport that has no rule in the slice; its frames end the slice
+ * there. Behind it a rule may cover its lports plus the shield's, which aligns better: ge2..ge24 take 1 entry, not 5.
+ * Used only when it saves entries. A shield change goes in two steps, so no frame ever meets a rule of other ports:
+ * first the old and new shield together with rules widened by both only, then the new layout.
+ */
+static int fp_layout(struct us48_cmic *u, int slice)
+{
+	struct fp_unit *f = &fp_u[u->modid];
+	u32 used = 0, sh, old = f->shield[slice].cov;
+	struct fp_rule *r;
+	int ret, n = fp_plan(f, slice, 0, 0);
+
+	list_for_each_entry(r, &f->rules[slice], node)
+		used |= r->lports;
+	sh = ~used;
+	if (!used || fp_plan(f, slice, sh, sh) >= n)
+		sh = 0;
+	else
+		n = fp_plan(f, slice, sh, sh);
+	if (n > FP_CAP)
+		return -ENOSPC;
+	if (old != sh && fp_plan(f, slice, old | sh, old & sh) <= FP_CAP) {
+		ret = fp_place(u, slice, old | sh, old & sh);
+		if (ret)
+			return ret;
+	}
+	return fp_place(u, slice, sh, sh);
 }
 
 /* extack wants a literal */

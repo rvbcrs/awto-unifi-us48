@@ -1,0 +1,217 @@
+#!/bin/sh
+# 802.1X port access control (UniFi switch.dot1x.*, switch.port.N.dot1x.mode) on the configuration cfg-apply writes to
+# $D1XC. The bridge blocks: a port in an 802.1X mode is locked (BR_PORT_LOCKED: only static fdb entries pass; the driver
+# sends unknown sources to the CPU, us48_cmic_sw.c CML_LOCKED). hostapd (driver=wired) speaks EAPOL and RADIUS on those
+# ports, and hostapd_cli -a runs this script for its events. Per port:
+#   auto    port-based: an authenticated supplicant opens the port (locked off), in its RADIUS VLAN with dynvlan; failed
+#           authentication, or no supplicant $DOT1X_GUEST_S s after link-up, opens it in the guest VLAN
+#   mac     per host: an 802.1X-authenticated MAC gets a static fdb entry; a host without a supplicant goes through MAB
+#           (bridge mab: its source becomes a locked fdb entry, radauth asks RADIUS, an accepted MAC goes static)
+#   multi   as mac, without MAB
+#   unauth  locked, nothing passes
+# Link down closes the port again (auto) or removes its hosts (mac, multi). Not applied: idle_timeout (hosts go at link
+# down), a RADIUS VLAN or the guest VLAN per host on mac/multi ports (the bridge gives a port one untagged VLAN).
+#
+#   dot1x restart | stop | tick (one pass of the link watch) | tickloop | mabloop (stdin: bridge monitor fdb)
+#   dot1x global IFNAME=<if> <level>EVENT <mac> [arg ...]      (hostapd_cli -a through the global control socket)
+NET=${NET:-/sys/class/net} BR=${BR:-br0} D=${D1XD:-/run/dot1x} C=${D1XC:-/run/dot1x/conf} H=${HAPD_RUN:-/run/hostapd}
+UPTIME=${UPTIME:-/proc/uptime} GUEST_S=${DOT1X_GUEST_S:-90}
+
+log() { logger -t dot1x "$*"; }
+ifn() { for _n in ge$1 xe$1; do [ -e "$NET/$_n" ] && { echo "$_n"; return; }; done; }
+mode() { while read -r _mi _mm; do [ "$_mi" = "$1" ] && { echo "$_mm"; return; }; done < "$D/ports.run"; }
+cget() { _r=; while read -r _ck _cv; do [ "$_ck" = "$1" ] && _r=$_cv; done < "$D/conf.run"; }	# -> $_r
+hapcli() { hostapd_cli -p "$H" -i "$@"; }
+
+vls() {	# <if>: its VLANs, "<vid>[ pvid][ untagged]" per line
+	bridge vlan show dev "$1" | awk '{ for (k = 1; k <= NF && $k !~ /^[0-9]+$/; k++); if (k > NF) next
+		f = ""; for (j = k + 1; j <= NF; j++) { if ($j == "PVID") f = f " pvid"; if ($j == "Untagged") f = f " untagged" }
+		print $k f }'
+}
+vset() {	# <if> <vid>: the port untagged in that VLAN instead of its own untagged ones (tagged VLANs stay); vrestore undoes it
+	[ -e "$D/vlan.$1" ] || vls "$1" > "$D/vlan.$1"
+	vls "$1" | while read -r _v _f; do [ -z "$_f" ] || [ "$_v" = "$2" ] || bridge vlan del dev "$1" vid "$_v"; done
+	bridge vlan add dev "$1" vid "$2" pvid untagged
+}
+vrestore() {	# ponytail: restores the VLANs of vset time; a cfg-apply VLAN change in between is undone (it restarts dot1x only for dot1x keys)
+	[ -e "$D/vlan.$1" ] || return 0
+	vls "$1" | while read -r _v _f; do grep -q -e "^$_v\$" -e "^$_v " "$D/vlan.$1" || bridge vlan del dev "$1" vid "$_v"; done
+	while read -r _v _f; do bridge vlan add dev "$1" vid "$_v" $_f; done < "$D/vlan.$1"
+	rm -f "$D/vlan.$1"
+}
+pvid() {	# <if>: the port VLAN for an fdb entry ("" on a VLAN-unaware bridge: its entries have no VLAN)
+	_f=0; read -r _f 2>/dev/null < "$NET/$BR/bridge/vlan_filtering"
+	[ "$_f" = 1 ] && vls "$1" | sed -n 's/^\([0-9]*\) pvid.*/\1/p'
+}
+
+close() {	# <if>: an auto port locked again, its VLANs back
+	bridge link set dev "$1" locked on
+	echo 1 > "$NET/$1/brport/flush"	# the driver flushes the ASIC on lock; this the software fdb
+	vrestore "$1"; rm -f "$D/guest.$1"
+}
+guest() {	# <if> <why>: an auto port open in the guest VLAN, once
+	cget guest; [ -n "$_r" ] && [ ! -e "$D/guest.$1" ] || return 0
+	vset "$1" "$_r"; : > "$D/guest.$1"
+	bridge link set dev "$1" locked off
+	log "$1: $2, port open in guest VLAN $_r"
+}
+allow() {	# <if> <mac> <why> [<vid>]: one host through the locked port, in the port VLAN
+	_av=${4:-$(pvid "$1")}
+	bridge fdb replace "$2" dev "$1" ${_av:+vlan "$_av"} master static && echo "$2 $1 $_av" >> "$D/fdb"
+	log "$1: $2 authorized ($3)"
+}
+deny() {	# <if> [<mac>]: the static entries of that host (of all hosts) on the port removed
+	[ -e "$D/fdb" ] || return 0
+	: > "$D/fdb.n"
+	while read -r _dm _di _dv; do
+		if [ "$_di" = "$1" ] && { [ -z "$2" ] || [ "$_dm" = "$2" ]; }; then bridge fdb del "$_dm" dev "$_di" ${_dv:+vlan "$_dv"} master
+		else echo "$_dm $_di $_dv" >> "$D/fdb.n"; fi
+	done < "$D/fdb"
+	mv "$D/fdb.n" "$D/fdb"
+}
+down() {	# <if> <mode>: link lost: hostapd forgets the hosts, the port closes
+	hapcli "$1" deauthenticate ff:ff:ff:ff:ff:ff > /dev/null
+	if [ "$2" = auto ]; then close "$1"; else deny "$1"; fi
+	log "$1: link down, port closed"
+}
+
+event() {
+	[ $# -ge 4 ] && [ "$(cat "$D/cli.pid" 2>/dev/null)" = "$PPID" ] || return 0	# not from the running hostapd_cli: stale
+	i=${2#IFNAME=} e=${3#<*>} m=$4 v=
+	shift 4
+	for a; do case $a in vlanid=*) v=${a#vlanid=} ;; esac; done
+	case $(mode "$i")/$e in
+	auto/AP-STA-CONNECTED)
+		vrestore "$i"; rm -f "$D/guest.$i"
+		cget dynvlan; [ -n "$v" ] && [ "$_r" = 1 ] && vset "$i" "$v"
+		bridge link set dev "$i" locked off
+		log "$i: $m authenticated${v:+, VLAN $v}, port open" ;;
+	auto/AP-STA-DISCONNECTED) close "$i"; log "$i: $m logged off, port closed" ;;
+	auto/CTRL-EVENT-EAP-FAILURE2) guest "$i" "$m failed 802.1X" ;;
+	mac/AP-STA-CONNECTED | multi/AP-STA-CONNECTED) allow "$i" "$m" 802.1X ;;
+	mac/AP-STA-DISCONNECTED | multi/AP-STA-DISCONNECTED) deny "$i" "$m"; log "$i: $m logged off" ;;
+	esac
+}
+
+tick() {
+	read -r now _x < "$UPTIME"; now=${now%.*}
+	cget guest; g=$_r
+	while read -r i m; do
+		[ "$m" = unauth ] && continue
+		c=0; read -r c 2>/dev/null < "$NET/$i/carrier"
+		if [ "$c" = 1 ]; then
+			if [ ! -e "$D/up.$i" ]; then echo "$now" > "$D/up.$i"
+			elif [ "$m" = auto ] && [ -n "$g" ] && [ ! -e "$D/gchk.$i" ]; then
+				read -r u < "$D/up.$i"
+				[ $((now - u)) -ge "$GUEST_S" ] || continue
+				: > "$D/gchk.$i"
+				flock 9; [ -n "$(hapcli "$i" list_sta)" ] || guest "$i" "no 802.1X supplicant"; flock -u 9
+			fi
+		elif [ -e "$D/up.$i" ]; then
+			rm -f "$D/up.$i" "$D/gchk.$i"
+			flock 9; down "$i" "$m"; flock -u 9
+		fi
+	done < "$D/ports.run"
+}
+
+mabloop() {	# ponytail: one MAC at a time (a silent server holds the next for 2 x 3 s); a rejected MAC retries when its locked entry ages out
+	while read -r m x i r; do
+		[ "$x" = dev ] || continue	# "Deleted ..."
+		case " $r " in *" locked "*) ;; *) continue ;; esac
+		[ "$(mode "$i")" = mac ] || continue
+		v=; set -- $r; while [ $# -gt 1 ]; do [ "$1" = vlan ] && v=$2; shift; done
+		a=$(echo "$m" | tr -d :) rc=2
+		while read -r k s p x; do
+			[ "$k" = auth ] || continue
+			o=$(RADAUTH_SECRET=$x radauth "$a" "$i" "$s:$p" < /dev/null); rc=$?
+			[ $rc -lt 2 ] && break
+		done < "$D/conf.run"
+		case $rc in
+		0) flock 9; allow "$i" "$m" "MAB, RADIUS $o" "$v"; flock -u 9 ;;
+		1) log "$i: $m rejected (MAB)" ;;
+		*) log "$i: $m: no answer from the RADIUS servers (MAB)" ;;
+		esac
+	done
+}
+
+hconf() {	# the hostapd configuration of every port, after its interface= line
+	printf '%s\n' driver=wired ieee8021x=1 use_pae_group_addr=1 eap_reauth_period=0 "ctrl_interface=$H" \
+		logger_syslog=-1 logger_syslog_level=2 logger_stdout=0
+	while read -r _hk _hs _hp _hx; do
+		case $_hk in auth|acct) printf '%s_server_addr=%s\n%s_server_port=%s\n%s_server_shared_secret=%s\n' "$_hk" "$_hs" "$_hk" "$_hp" "$_hk" "$_hx" ;; esac
+	done < "$D/conf.run"
+	cget dynvlan; [ "$_r" = 1 ] && printf 'dynamic_vlan=1\nvlan_file=%s/vlans\n' "$D"	# a VLAN not in it: rejected
+	return 0
+}
+
+stop() {
+	for p in cli hostapd tick mab mon; do
+		[ -s "$D/$p.pid" ] || continue
+		read -r n < "$D/$p.pid"; kill "$n" 2>/dev/null
+		[ "$p" = hostapd ] || continue
+		c=0; while kill -0 "$n" 2>/dev/null && [ $c -lt 5 ]; do sleep 1; c=$((c + 1)); done	# its control sockets go
+	done
+	if [ -e "$D/ports.run" ]; then
+		while read -r i m; do
+			bridge link set dev "$i" locked off mab off
+			vrestore "$i"; deny "$i"
+		done < "$D/ports.run"
+		echo 0 > "$NET/$BR/bridge/no_linklocal_learn"
+	fi
+	rm -f "$D"/*.pid "$D"/*.run "$D"/*.conf "$D"/vlans "$D"/fdb "$D"/fdb.* "$D"/up.* "$D"/gchk.* "$D"/guest.* "$D"/vlan.*
+}
+
+restart() {
+	stop
+	[ -s "$C" ] || return 0
+	cp "$C" "$D/conf.run" || return 1
+	: > "$D/ports.run"
+	while read -r k n m; do
+		[ "$k" = port ] || continue
+		i=$(ifn "$n")
+		if [ -n "$i" ]; then echo "$i $m" >> "$D/ports.run"; else log "port $n: no interface, 802.1X not applied"; fi
+	done < "$D/conf.run"
+	echo 1 > "$NET/$BR/bridge/no_linklocal_learn"	# EAPOL would otherwise teach the bridge the supplicant: it would pass
+	cf=
+	while read -r i m; do
+		mb=off; [ "$m" = mac ] && mb=on	# MAB needs learning on: the locked entries are learned
+		bridge link set dev "$i" locked on mab $mb
+		echo 1 > "$NET/$i/brport/flush"
+		[ "$m" = unauth ] || cf="$cf $D/$i.conf"
+	done < "$D/ports.run"
+	[ -n "$cf" ] || return 0
+	cget auth; [ -n "$_r" ] || { log "no RADIUS server: the 802.1X ports stay closed"; return 0; }
+	hc=$(hconf)
+	for f in $cf; do i=${f##*/}; printf 'interface=%s\n%s\n' "${i%.conf}" "$hc" > "$f"; done
+	cget vlans; for v in $_r; do echo "$v $BR"; done > "$D/vlans"	# wired: hostapd only checks the VLAN, dot1x moves the port
+	mkdir -p "$H"
+	# -B prints the interface states before it detaches: kept out of the output of cfg-apply, logged only on failure
+	o=$(hostapd -B -P "$D/hostapd.pid" -g "$H/global" $cf 2>&1 9>&-) || { log "hostapd did not start: $o"; return 1; }
+	hostapd_cli -B -P "$D/cli.pid" -p "$H" -i global -a "$0" > /dev/null 9>&-
+	"$0" tickloop < /dev/null > /dev/null 2>&1 9>&- &
+	echo $! > "$D/tick.pid"
+	if grep -q ' mac$' "$D/ports.run"; then
+		mkfifo -m 600 "$D/fdb.fifo"
+		bridge monitor fdb > "$D/fdb.fifo" 2> /dev/null < /dev/null 9>&- &
+		echo $! > "$D/mon.pid"
+		"$0" mabloop < "$D/fdb.fifo" > /dev/null 2>&1 9>&- &
+		echo $! > "$D/mab.pid"
+	fi
+	while read -r i m; do	# a link flap: supplicants send EAPOL-Start at link-up (wired hostapd does not start EAP)
+		[ "$m" = unauth ] && continue
+		f=0; read -r f < "$NET/$i/flags"
+		[ $((f & 1)) = 1 ] && ip link set "$i" down && ip link set "$i" up
+	done < "$D/ports.run"
+}
+
+mkdir -p "$D" && chmod 700 "$D" || exit 1	# RADIUS secrets
+exec 9>> "$D/lock"
+case $1 in
+restart) flock 9; restart ;;
+stop) flock 9; stop ;;
+global) flock 9; event "$@" ;;
+tick) tick ;;
+tickloop) while sleep 1; do tick; done ;;
+mabloop) mabloop ;;
+*) echo "usage: dot1x restart | stop | tick | tickloop | mabloop | global IFNAME=<if> <event> ..." >&2; exit 2 ;;
+esac

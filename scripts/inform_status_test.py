@@ -97,6 +97,7 @@ def main():
       '     tx_multicast: 22\\n     tx_broadcast: 33\\n     cpu_tx_broadcast: 99\\n" ;;\n-S:*) echo "NIC statistics:" ;;\n'
       '-m:xe25) cat <<"E"\n' + SFP + 'E\n;;\n-a:ge5) printf "Pause parameters for ge5:\\nAutonegotiate:\\ton\\nRX:\\t\\ton\\nTX:\\t\\ton\\n'
       'RX negotiated: on\\nTX negotiated: off\\n" ;;\n-a:*) echo called >> ' + str(t) + '/ethtool-a ;;\n*) exit 1 ;;\nesac\n')
+    w(shim / "awk", '#!/bin/sh\necho x >> ' + str(t) + '/awk-calls\nexec busybox awk "$@"\n')  # counts the forks
     for f in shim.iterdir():
         f.chmod(0o755)
 
@@ -118,7 +119,7 @@ def main():
     for k, v in exp.items():
         assert j[k] == v, (k, j[k], v)
     # storm control 0x8, LLDP-MED 0x10, STP 0x40, port security 0x200, loop protection (keepalive) 0x100000
-    assert j["switch_caps"]["feature_caps"] == 0x1003fc and j["switch_caps"]["vlan_caps"] == 7, j["switch_caps"]
+    assert j["switch_caps"]["feature_caps"] == 0x1003fe and j["switch_caps"]["vlan_caps"] == 7, j["switch_caps"]
     acl = {k: j["switch_caps"].get(k) for k in ("max_global_acls", "max_custom_ip_acls", "max_custom_mac_acls")}
     assert acl == {"max_global_acls": 2, "max_custom_ip_acls": 6, "max_custom_mac_acls": 6}, j["switch_caps"]
     assert j["switch_caps"]["max_mirror_sessions"] == 1 and j["switch_caps"]["max_aggregate_sessions"] == 26, j["switch_caps"]
@@ -162,6 +163,9 @@ def main():
     # flow control: negotiated pause (ethtool -a) only for ports with it on; jumbo = an MTU above 1500; loopd's err-disable
     assert (pt[5]["flowctrl_rx"], pt[5]["flowctrl_tx"], pt[4]["flowctrl_rx"]) == (True, False, False)
     assert not (t / "ethtool-a").exists(), "ethtool -a only where flow control is on"
+    # a fork costs ~15 ms on the switch: an awk per port made a 52-port inform take ~2.5 s
+    n = len((t / "awk-calls").read_text().split())
+    assert n < 10, f"{n} awk runs: per-port work must not fork"
     assert (pt[7]["jumbo"], pt[8]["jumbo"]) == (True, False)
     assert (pt[9]["error_disabled"], pt[9]["enable"], pt[10]["error_disabled"]) == (True, True, False)
     assert j["poe_power_used"] == "6.40"

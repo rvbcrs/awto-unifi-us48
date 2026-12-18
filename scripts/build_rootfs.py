@@ -20,6 +20,8 @@
   when the kernel bridge turns STP on; cfg-apply sets version, priority and per-port STP from switch.stp.*; cached in
   tmp/rootfs/tools-bin/.
 - loopd (tools/loopd.c): loop protection (UniFi "keepalive"), S32loopd starts it; selftest loopd -T.
+- hostapd + hostapd_cli (2.12, static, wired driver, RADIUS client, no EAP server) and radauth (tools/radauth.c, MAB):
+  802.1X (UniFi switch.dot1x.*), /usr/sbin/dot1x runs them; cached in tmp/rootfs/tools-bin/; selftest radauth -T.
 
 - --tools (#84, debug image only): static test tools into <stage>/usr/bin: memtester, cyclictest (rt-tests, with the
   tools/numa-stub libnuma stand-in), tinymembench, plus tools/us48bench.c, tools/rngtest.c, tools/pktblast.c (#203). Built tools are cached in
@@ -102,6 +104,11 @@ NETSNMP = ("net-snmp-5.9.5.2", "https://downloads.sourceforge.net/project/net-sn
 # mstpd: RSTP (UniFi switch.stp.*); GitHub tag archive, the project publishes no release tarball
 MSTPD = ("mstpd-0.2.0", "https://github.com/mstpd/mstpd/archive/refs/tags/0.2.0.tar.gz",
          "37cbc03ab14763a2d477d2230508ab98c2acec43fa869b985c264d44e125c386")
+# hostapd (802.1X authenticator, UniFi switch.dot1x.*): internal crypto (RADIUS needs MD5; the default is OpenSSL)
+HOSTAPD = ("hostapd-2.12", "https://w1.fi/releases/hostapd-2.12.tar.gz",
+           "f43502561c28ba47ab77e18e1a973d07361c68cc8b14178e619bd5796b70eabd")
+HOSTAPD_CONFIG = ("CONFIG_DRIVER_WIRED=y\nCONFIG_CTRL_IFACE=y\nCONFIG_TLS=internal\nCONFIG_INTERNAL_LIBTOMMATH=y\n"
+                  "CONFIG_NO_RANDOM_POOL=y\nCONFIG_IPV6=y\n")
 SFP_CORE = Path(os.environ.get("AWTO_SFP_CORE_REPO", ROOT.parent / "awto-sfp-core"))
 TOOLS_BIN = WORK / "tools-bin"
 
@@ -450,6 +457,27 @@ def build_lldpd(jobs: int, stage: Path) -> None:
     log(f"lldpd staged: lldpd {(dst / 'lldpd').stat().st_size} B, lldpcli {(dst / 'lldpcli').stat().st_size} B")
 
 
+def build_hostapd(jobs: int, stage: Path) -> None:
+    """hostapd + hostapd_cli static against musl, built once into TOOLS_BIN (delete to rebuild); /usr/sbin/dot1x runs them."""
+    TOOLS_BIN.mkdir(parents=True, exist_ok=True)
+    progs = ("hostapd", "hostapd_cli")
+    if not all((TOOLS_BIN / n).exists() for n in progs):
+        src = unpack(HOSTAPD, WORK / "src") / "hostapd"
+        (src / ".config").write_text(HOSTAPD_CONFIG)
+        # CFLAGS through the environment: the Makefile adds its include paths with +=, a command-line CFLAGS drops them
+        env = dict(os.environ, CFLAGS=" ".join([*ARCH_FLAGS, "-MMD"]), LDFLAGS="-static")
+        run(["make", f"-j{jobs}", f"CC={CROSS}gcc", *progs], cwd=src, env=env)
+        for n in progs:
+            run([f"{CROSS}strip", str(src / n)])
+            shutil.copy2(src / n, TOOLS_BIN / n)
+    dst = stage / "usr/sbin"
+    dst.mkdir(parents=True, exist_ok=True)
+    for n in progs:
+        static_only(TOOLS_BIN / n)
+        shutil.copy2(TOOLS_BIN / n, dst / n)
+    log(f"hostapd staged: hostapd {(dst / 'hostapd').stat().st_size} B, hostapd_cli {(dst / 'hostapd_cli').stat().st_size} B")
+
+
 def install_sfpwatch(stage: Path) -> None:
     """sfpwatch (awto-sfp-core sfpwatch/, POSIX sh) -> /usr/sbin; /etc/sfpwatch.conf port list generated from hwdb (SFP ports only)."""
     src = SFP_CORE / "sfpwatch/sfpwatch"
@@ -518,11 +546,13 @@ def build_informd(stage: Path) -> None:
 
 
 def build_loopd(stage: Path) -> None:
-    """tools/loopd.c (loop protection, UniFi keepalive) -> /usr/sbin/loopd (selftest: loopd -T)."""
-    dst = stage / "usr/sbin/loopd"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    run([*cc_cmd(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(dst), str(ROOT / "tools/loopd.c")])
-    run([f"{CROSS}strip", str(dst)])
+    """tools/loopd.c (loop protection, UniFi keepalive) -> /usr/sbin/loopd, tools/radauth.c (802.1X MAB) -> /usr/sbin/radauth
+    (selftests: loopd -T, radauth -T)."""
+    for n in ("loopd", "radauth"):
+        dst = stage / "usr/sbin" / n
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        run([*cc_cmd(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(dst), str(ROOT / f"tools/{n}.c")])
+        run([f"{CROSS}strip", str(dst)])
 
 
 def build_fw_verify(stage: Path) -> None:
@@ -579,6 +609,7 @@ def build(stage: Path, jobs: int = os.cpu_count() or 4, tools: bool = False) -> 
     build_lldpd(jobs, stage)
     build_netsnmp(jobs, stage)
     build_mstpd(stage)
+    build_hostapd(jobs, stage)
     install_sfpwatch(stage)
     build_informd(stage)
     build_loopd(stage)

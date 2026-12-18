@@ -40,6 +40,16 @@ Stateless per-port rules in the ASIC field processor instead of the A9. Driver: 
   SrcPort blocks, so one rule on ge2..ge24 takes 5 entries instead of 23. The shared rule has one counter: the tc stats
   of each port show the hits of all its ports, counted from the moment the port's rule was added. A rule that does not
   fit is refused ("slice full (64 TCAM entries)").
+- Shield: IPBM is ignored on this part, so the port has to be in the key. When it saves entries, a slice starts with
+  entries without an action for every lport that has no rule in the slice (the shield): frames from those ports end
+  the slice there. The rules behind it may then also cover the shielded ports, which aligns better: a rule on ge2..ge24
+  takes 1 entry instead of 5. A shield change goes in two steps (old and new shield together first), so a frame never
+  meets a rule of other ports.
+- Order matters: a rule whose port set differs from the others (a port with only part of the rules) costs every other
+  rule of the slice several entries again. cfg-apply therefore puts each rule on all ports before the next one. Set up
+  port by port, a full IPv4 slice (4 DHCP guard + 6 IP ACL + 4 network isolation rules) overflowed on ge21 and ge23
+  even though the end state needs 18 entries; rule by rule the worst moment needs 23. A simulation of the planner
+  puts the limit at about 54 rules per slice on ge2..ge24 when they are added rule by rule.
 - Actions: accept (DropCancel), drop, trap (copy to CPU + drop), redirect to a switch port (`fwd to`; DGLP, crosses HiGig),
   priority 0..7 (`CHANGE_CPU_COS`: the CPU queue only), egress queue 0..7 (`skbedit queue_mapping`: new COS, the queue
   the frame leaves a front port through, over the DSCP or 802.1p one). One priority and one queue per rule. A rule without an action matches
@@ -49,6 +59,9 @@ Stateless per-port rules in the ASIC field processor instead of the A9. Driver: 
   VLAN match, the 64-entry capacity, shared rules, the egress queue and rules without an action: board-tested on unit 0
   of 48-1 (2026-12-18). Priority as CPU queue (`CHANGE_CPU_COS`): tc `skbedit priority 3` put the frames in CPU queue 3
   while their front-port COS stayed the DSCP one (step5e, 2026-12-18).
+  Shield and rule order (step5h, 2026-12-18): the full set (DHCP guard on VLAN 1 and 20, QoS on VLAN 1 and 20, 6 IP
+  ACLs, 2 networks, 6 MAC ACLs) on ge2..ge24: all 22 rules of every port in hardware; on ge16 the last IPv4 rules
+  (network 2 both ways, IP ACL 6) and MAC ACL 6 dropped, other traffic passed, each counter +10.
 - Not yet: police/meter, mirror (`dup`), IPv6, NAT (stateful: stays on the CPU zero-copy flowtable, `us48_cmic_zc.c`).
 
 ## Hardware facts (BCM53344, SDK 6.5.16 + board, 2026-12-15)

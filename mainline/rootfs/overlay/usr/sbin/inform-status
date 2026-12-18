@@ -130,6 +130,11 @@ for d in "$R"/sys/bus/i2c/drivers/bcm59111/*-00*; do
 	for l in "$d"/hwmon/hwmon*/temp1_label; do rd "$l" ""; done
 	case $V in PoE-[0-9][0-9]) eval "CHIP_${V#PoE-}=\$d" ;; esac
 done
+# broadcast/multicast exist only as MAC counters (ethtool -S, us48_cmic_stats.c); stats64 has rx multicast only. One
+# awk for all ports, not one per port: a fork costs ~15 ms on the switch -> MIB_<port>="rx_bcast tx_mcast tx_bcast"
+eval "$(for p in "$net"/ge* "$net"/xe*; do [ -e "$p" ] || continue; i=${p##*/}; echo "port ${i#??}"; ethtool -S "$i" 2>/dev/null; done |
+	awk '$1 == "port" { n = $2; P[n] } $1 == "rx_broadcast:" { r[n] = $2 } $1 == "tx_multicast:" { m[n] = $2 } $1 == "tx_broadcast:" { b[n] = $2 }
+	END { for (n in P) printf "MIB_%d=\"%d\t%d\t%d\"\n", n, r[n], m[n], b[n] }')"
 
 {
 	n=0
@@ -181,9 +186,7 @@ done
 			}
 			END { printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s", vn, pn, sn, rv, tt, n3(te), n3(vo), n3(cu), dbm(tx), dbm(rx) }')
 		fi
-		# broadcast/multicast exist only as MAC counters (ethtool -S, us48_cmic_stats.c); stats64 has rx multicast only
-		mib=$(ethtool -S "$i" 2>/dev/null | awk '$1 == "rx_broadcast:" { r = $2 } $1 == "tx_multicast:" { m = $2 } $1 == "tx_broadcast:" { b = $2 }
-			END { printf "%d\t%d\t%d", r, m, b }')
+		eval "mib=\${MIB_$n:-0	0	0}"
 		rd "$p/brport/path_cost" 0; pc=$V
 		rd "$p/mtu" 1500; mtu=$V
 		ed=0; [ -e "$R/run/errdisable/$n" ] && ed=1	# loop protection (loopd) took the port down
@@ -308,13 +311,13 @@ END {
 	if (pw > 0) printf ",\"poe_power_used\":\"%.2f\"", pw	# as stock: a "%.2f" string, only when not 0
 	if (tot) printf ",\"total_mac_in_used\":%d", tot
 	printf ",\"has_fan\":true,\"fan_level\":%d,\"has_temperature\":true,\"general_temperature\":%d,\"overheating\":%s", fan, temp / 1000, b(temp >= 80000)
-	# feature_caps 0x1003fc: port isolation 0x4, storm control 0x8, LLDP-MED 0x10, egress rate limit 0x20, STP 0x40, DHCP
+	# feature_caps 0x1003fe: 802.1X 0x2, port isolation 0x4, storm control 0x8, LLDP-MED 0x10, egress rate limit 0x20, STP 0x40, DHCP
 	# guard 0x80, IGMP snooping 0x100, port security 0x200, loop protection (keepalive) 0x100000; one mirror session (the driver: one destination per unit); 26 bonds (stock: ports / 2, at most 26); as
-	# cfg-apply applies them (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14.1, 20, 21 and 22); vlan_caps 7: per-VLAN QoS 0x1, PVID 0x2,
+	# cfg-apply applies them (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14.1, 20, 21, 22 and 23); vlan_caps 7: per-VLAN QoS 0x1, PVID 0x2,
 	# VLAN membership 0x4. ACL maxima (stock 128 each): a field processor slice holds 64 entries per unit and a rule on
 	# all bridge ports of a unit takes about 5 (UnifiFW docs/fp-offload.md), so about 12 such rules per slice. The IPv4
 	# slice also holds DHCP guard, the MAC slice also per-VLAN QoS: 2 global and 6 custom IP entries, 6 custom MAC entries
-	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":1049596,\"vlan_caps\":7,\"max_mirror_sessions\":1,\"max_aggregate_sessions\":26,\"max_global_acls\":2,\"max_custom_ip_acls\":6,\"max_custom_mac_acls\":6}", power
+	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":1049598,\"vlan_caps\":7,\"max_mirror_sessions\":1,\"max_aggregate_sessions\":26,\"max_global_acls\":2,\"max_custom_ip_acls\":6,\"max_custom_mac_acls\":6}", power
 	printf ",\"sys_stats\":{\"loadavg_1\":%s,\"loadavg_5\":%s,\"loadavg_15\":%s,\"mem_total\":%d,\"mem_used\":%d,\"mem_buffer\":%d}", q(L[1]), q(L[2]), q(L[3]), M[1], M[2], M[3]
 	printf ",\"system-stats\":{\"cpu\":%s,\"mem\":%s,\"uptime\":\"%d\"}", q(sprintf("%.1f", L[1] * 100 > 100 ? 100 : L[1] * 100)), q(sprintf("%.1f", M[1] ? M[2] * 100 / M[1] : 0)), up
 	printf ",\"if_table\":[{\"name\":\"eth0\",\"mac\":%s,\"ip\":%s,\"netmask\":%s,\"up\":true,\"speed\":1000,\"full_duplex\":true,\"num_port\":%d}]", q(mac), q(ip), q(mask(pfx)), np
