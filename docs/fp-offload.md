@@ -17,7 +17,7 @@ Stateless per-port rules in the ASIC field processor instead of the A9. Driver: 
   tc qdisc add dev ge17 clsact
   tc filter add dev ge17 ingress protocol ip pref 1 flower skip_sw ip_proto icmp action trap
   ```
-- Trap and priority exist in tc only (`action trap`, `action skbedit priority N`); nft offload has no verb for them. Redirect: nft `fwd to` or tc `mirred egress redirect`.
+- Trap, priority and egress queue exist in tc only (`action trap`, `action skbedit priority N`, `action skbedit queue_mapping N`); nft offload has no verb for them. Redirect: nft `fwd to` or tc `mirred egress redirect`.
 - Rules also run in software for frames that reach the CPU (frames to the port's own address): the HW hit is in the FP counter (nft `counter` = HW stats).
 
 ## Supported
@@ -25,20 +25,52 @@ Stateless per-port rules in the ASIC field processor instead of the A9. Driver: 
 | Match | Key |
 |---|---|
 | ingress port | implicit (the bound netdev): F1 sel 1 SrcPort = modid << 6 \| lport |
+| VLAN ID (`vlan_id`, 802.1Q only) | F3 sel 3 OuterVlanId (both user slices) |
 | IPv4 src/dst (masked), ip proto, L4 sport/dport (masked), TOS, TCP flags | slice 0: F2 sel 0 + FIXED IpType = IPv4 |
 | EtherType, src/dst MAC (masked) | slice 1: F2 sel 5 |
 
-- IPv4 fields and MACs in one rule: refused (different slices).
-- Actions: accept (DropCancel), drop, trap (copy to CPU + drop), redirect to a switch port (`fwd to`; DGLP, crosses HiGig), priority 0..7. Every rule has its own HW counter.
+- IPv4 fields and MACs in one rule: refused (different slices). A rule without IPv4 fields whose only action is
+  `skbedit priority` or `queue_mapping` goes to the QoS slice.
+- A VLAN match is the VLAN the ASIC classified the frame into. In a VLAN-aware bridge this is the tag of a tagged frame
+  and the port's PVID for an untagged one; the IPv4 key is parsed past the tag. In a VLAN-unaware bridge a tagged frame
+  keeps its tag as OuterVlan, but an untagged frame gets the bridge's slot VLAN 4032, so `vlan_id 1` does not match it.
+  VLAN priority, DEI and 802.1ad are refused.
+- Capacity: 64 TCAM entries per user slice. Identical rules on several ports of one unit (same pref, match and actions,
+  and no other rule with that pref in the slice) share one hardware rule. Its entries cover the ports in aligned
+  SrcPort blocks, so one rule on ge2..ge24 takes 5 entries instead of 23. The shared rule has one counter: the tc stats
+  of each port show the hits of all its ports, counted from the moment the port's rule was added. A rule that does not
+  fit is refused ("slice full (64 TCAM entries)").
+- Actions: accept (DropCancel), drop, trap (copy to CPU + drop), redirect to a switch port (`fwd to`; DGLP, crosses HiGig),
+  priority 0..7 (new internal priority: picks the CPU queue only), egress queue 0..7 (`skbedit queue_mapping`: new COS,
+  the queue the frame leaves a front port through). One priority or queue per rule. A rule without an action matches
+  and does nothing: as the first hit of its slice it stops the later rules of that slice (an ACL permit), while a rule
+  in the other slice still applies. Every hardware rule has its own counter.
 - Board-tested on both units (#241): accept, drop, counters, port match, MAC match; tc drop, trap, redirect (cross-unit, both directions), priority.
-- Not yet: police/meter, mirror (`dup`), VLAN match, IPv6, NAT (stateful: stays on the CPU zero-copy flowtable, `us48_cmic_zc.c`).
+  VLAN match, the 64-entry capacity, shared rules, the egress queue and rules without an action: board-tested on unit 0
+  of 48-1 (2026-12-18).
+- Not yet: police/meter, mirror (`dup`), IPv6, NAT (stateful: stays on the CPU zero-copy flowtable, `us48_cmic_zc.c`).
 
 ## Hardware facts (BCM53344, SDK 6.5.16 + board, 2026-12-15)
 
-- Slices: physical 0 = driver CPU-queue rules ([cpu-protect.md](cpu-protect.md)), 1 = IPv4 user rules, 2 = MAC user rules; a higher slice wins a conflicting action.
-- `field_slice_size128` (SDK `feature.c`): 128 entries per slice, slice s at FP_TCAM index s × 256; counters slice × 256 + 2 × COUNTER_INDEX (mode 1 = even slot, verified).
+- Slices: physical 0 = driver CPU-queue rules ([cpu-protect.md](cpu-protect.md)), 1 = IPv4 user rules, 2 = MAC user rules,
+  3 = QoS user rules (MAC slice key); a higher slice wins a conflicting action. Slice 3 has storage of its own (a TCAM
+  write at 0x300 left slices 0 to 2 alone) and `FP_SLICE_ENABLE` reads 0xffff (all 8 slices and lookups on).
+- Within a slice the first hit is the only hit. A QoS rule (VLAN + EtherType, new COS) in the MAC slice therefore hid
+  every MAC rule after it for the frames it matched (a MAC drop in that VLAN passed, 2026-12-18). Rules without an
+  IPv4 field whose only action is priority or queue now go to slice 3, so a queue and a drop both apply.
+- Slice s at FP_TCAM index s × 256; counters slice × 256 + 2 × COUNTER_INDEX (mode 1 = even slot, verified).
+- Only 64 entries per slice work, although the SDK `feature.c` sets `field_slice_size128` for this part. Measured
+  2026-12-18 with 100 rules in one slice: an entry written at index 64 + k replaces the entry at index k, and its hits
+  count on the counter of the rule at index k. Indexes 0 to 63 each match and count on their own.
 - `fp_stage_multi_stage` false: no VFP / EFP stage on this part.
 - FP_GLOBAL_MASK_TCAM IPBM is ignored (rule matched with IPBM of another port and with VALID 0): the port must be in the key. VALID still written (SDK).
 - X/Y TCAM encoding as L2_USER_ENTRY. Within a slice the lowest index wins; equal prio keeps insertion order (nft chain order).
+- Every front-port frame is in COS 0: `PORT_COS_MAP` (IPIPE 0x44480000 + i) is all zero and `COS_MAP_SEL` 0, so PCP is
+  not trusted. Egress schedules the 8 queues with WDRR (`XQCOSARBSEL` 3, weights in `WRRWEIGHT_COS`).
+- Policy `CHANGE_COS_OR_INT_PRI` (3 bits at 151 / 168 / 192, red / yellow / green): 5 = new internal priority, which
+  moves only the CPU queue (`CPU_COS_MAP`), a front port still sends in COS 0; 1 = new COS, the front-port queue
+  whatever `PORT_COS_MAP` says, CPU queue 0. Measured 2026-12-18 with `EGR_PERQ_XMT_COUNTERS` (EPIPE 0x34580000 +
+  lport × 8 + COS, packets in bits 0..26; matches the MIB TX count).
+- A redirect back to the ingress port is dropped, and so is one to ge1 (not in `br0`, so not in the frame's VLAN).
 - New int pri (priority action) shows as the CPU COS in RX DCB word 4 bits 5:0. Trapped copies set RX DCB w8 bit 12 and a w9 bit, and arrive with their VLAN tag (+4 bytes). Read with the `rx_dump=N` module parameter.
 - A port leaving a netns with a live offloaded chain: nft sends no unbind; the driver flushes the port's rules on NETDEV_UNREGISTER.

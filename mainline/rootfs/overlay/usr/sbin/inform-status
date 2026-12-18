@@ -308,10 +308,13 @@ END {
 	if (pw > 0) printf ",\"poe_power_used\":\"%.2f\"", pw	# as stock: a "%.2f" string, only when not 0
 	if (tot) printf ",\"total_mac_in_used\":%d", tot
 	printf ",\"has_fan\":true,\"fan_level\":%d,\"has_temperature\":true,\"general_temperature\":%d,\"overheating\":%s", fan, temp / 1000, b(temp >= 80000)
-	# feature_caps 0x10037c: port isolation 0x4, storm control 0x8, LLDP-MED 0x10, egress rate limit 0x20, STP 0x40, IGMP
-	# snooping 0x100, port security 0x200, loop protection (keepalive) 0x100000; one mirror session (the driver: one destination per unit); 26 bonds (stock: ports / 2, at most 26); as
-	# cfg-apply applies them (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14.1, 20 and 21)
-	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":1049468,\"vlan_caps\":6,\"max_mirror_sessions\":1,\"max_aggregate_sessions\":26}", power
+	# feature_caps 0x1003fc: port isolation 0x4, storm control 0x8, LLDP-MED 0x10, egress rate limit 0x20, STP 0x40, DHCP
+	# guard 0x80, IGMP snooping 0x100, port security 0x200, loop protection (keepalive) 0x100000; one mirror session (the driver: one destination per unit); 26 bonds (stock: ports / 2, at most 26); as
+	# cfg-apply applies them (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14.1, 20, 21 and 22); vlan_caps 7: per-VLAN QoS 0x1, PVID 0x2,
+	# VLAN membership 0x4. ACL maxima (stock 128 each): a field processor slice holds 64 entries per unit and a rule on
+	# all bridge ports of a unit takes about 5 (UnifiFW docs/fp-offload.md), so about 12 such rules per slice. The IPv4
+	# slice also holds DHCP guard, the MAC slice also per-VLAN QoS: 2 global and 6 custom IP entries, 6 custom MAC entries
+	printf ",\"total_max_power\":%d,\"uplink\":\"eth0\",\"switch_caps\":{\"feature_caps\":1049596,\"vlan_caps\":7,\"max_mirror_sessions\":1,\"max_aggregate_sessions\":26,\"max_global_acls\":2,\"max_custom_ip_acls\":6,\"max_custom_mac_acls\":6}", power
 	printf ",\"sys_stats\":{\"loadavg_1\":%s,\"loadavg_5\":%s,\"loadavg_15\":%s,\"mem_total\":%d,\"mem_used\":%d,\"mem_buffer\":%d}", q(L[1]), q(L[2]), q(L[3]), M[1], M[2], M[3]
 	printf ",\"system-stats\":{\"cpu\":%s,\"mem\":%s,\"uptime\":\"%d\"}", q(sprintf("%.1f", L[1] * 100 > 100 ? 100 : L[1] * 100)), q(sprintf("%.1f", M[1] ? M[2] * 100 / M[1] : 0)), up
 	printf ",\"if_table\":[{\"name\":\"eth0\",\"mac\":%s,\"ip\":%s,\"netmask\":%s,\"up\":true,\"speed\":1000,\"full_duplex\":true,\"num_port\":%d}]", q(mac), q(ip), q(mask(pfx)), np

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Ingress field processor (FP_TCAM) offload of per-port flower rules: tc flower / nft netdev `flags offload`
- * (TC_SETUP_BLOCK, clsact ingress). Stateless match + drop / trap / redirect / priority, per-rule HW counter (#241).
+ * (TC_SETUP_BLOCK, clsact ingress). Stateless match + drop / trap / redirect / priority / egress queue, per-rule HW
+ * counter (#241).
+ * A VLAN match (flower vlan_id) is the VLAN the ASIC classified the frame into: its tag, or the port's PVID untagged.
  */
 #include <linux/etherdevice.h>
 #include <linux/module.h>
@@ -20,9 +22,10 @@
 #define TCAM_W			15
 #define POL_W			8
 #define FP_ENT			256			/* TCAM index stride per slice */
-#define FP_CAP			128			/* usable entries per slice: BCM53344 field_slice_size128 (SDK feature.c) */
-#define FP_NSLICE		2			/* user rule slices: 0 = IPv4, 1 = MAC */
-#define FP_SYS_SLICE		2			/* driver rules: CPU queue classes (us48_cmic_cpuq.c) */
+#define FP_CAP			64			/* entries per slice: from index 64 on an entry overwrites index - 64 (measured on
+							 * BCM53344, 2026-12-18; SDK feature.c says field_slice_size128) */
+#define FP_NSLICE		3			/* user rule slices: 0 = IPv4, 1 = MAC, 2 = QoS */
+#define FP_SYS_SLICE		3			/* driver rules: CPU queue classes (us48_cmic_cpuq.c) */
 /* Logical -> physical slice. A higher physical slice wins conflicting actions: user rules beat the system defaults. */
 #define FP_PHYS(s)		((s) == FP_SYS_SLICE ? 0 : (s) + 1)
 
@@ -41,9 +44,10 @@
 #define Q_ETYPE_F2		77	/* F2 sel 5 (slice 1): EtherType, SrcMac, DstMac */
 #define Q_SMAC			93
 #define Q_DMAC			141
-/* F1, F2, F3 per physical slice (system, IPv4, MAC). Port match is in the key: FP_GLOBAL_MASK_TCAM IPBM is ignored
- * on BCM53344 (#241). */
-static const u8 fp_sel[FP_SYS_SLICE + 1][3] = { { 1, 5, 0 }, { 1, 0, 0 }, { 1, 5, 0 } };
+#define Q_OVID			24	/* F3 sel 3 (both user slices): OuterVlanId 12 b, the VLAN the ASIC gave the frame */
+/* F1, F2, F3 per physical slice (system, IPv4, MAC, QoS). Port match is in the key: FP_GLOBAL_MASK_TCAM IPBM is
+ * ignored on BCM53344 (#241). The QoS slice has the MAC slice's key. */
+static const u8 fp_sel[FP_SYS_SLICE + 1][3] = { { 1, 5, 0 }, { 1, 0, 3 }, { 1, 5, 3 }, { 1, 5, 3 } };
 
 /* FP_POLICY_TABLE fields (lsb) and SDK trx/field.c action values; G/Y/R = meter colours, all set alike. */
 #define P_R_DROP		147
@@ -56,7 +60,7 @@ static const u8 fp_sel[FP_SYS_SLICE + 1][3] = { { 1, 5, 0 }, { 1, 0, 0 }, { 1, 5
 #define P_REDIR			42	/* REDIRECTION 15 b: modid << 6 | port */
 #define P_R_CHPRI		151
 #define P_Y_CHPRI		168
-#define P_G_CHPRI		192	/* 5 = new COS/internal priority */
+#define P_G_CHPRI		192	/* 5 = new internal priority (also the CPU queue), 1 = new COS (egress queue only) */
 #define P_R_PRI			21
 #define P_Y_PRI			26
 #define P_G_PRI			31
@@ -71,15 +75,31 @@ struct fp_bind {
 	bool egress;			/* clsact egress block: matchall mirror only */
 };
 
+/*
+ * One match + actions in hardware for the ports in lports (same unit), one HW counter. Identical tc rules of several
+ * ports (same prio, key and actions; no other rule of that prio in the slice, so each port's order holds) share it:
+ * its entries cover lports with aligned SrcPort blocks (fp_cover), ge2..ge24 in 5 entries instead of 23.
+ */
 struct fp_rule {
 	struct list_head node;		/* slice list, TCAM order */
+	struct list_head membs;		/* struct fp_memb: the tc rules it stands for */
+	u32 prio;
+	u32 lports;
+	u8 slice;
+	u8 ctr;				/* counter within the slice, even, < 2 * FP_CAP */
+	u8 nent, nnent;			/* entries in hardware / after fp_layout */
+	int idx, nidx;			/* first entry in hardware (-1: none) / after fp_layout */
+	bool dirty;
+	u32 dm[TCAM_W], pol[POL_W];	/* key + mask (not X/Y) without SrcPort; policy without counter */
+};
+
+/* One tc rule of one port; its stats are its rule's counter (shared: the hits of all its ports). */
+struct fp_memb {
+	struct list_head node;
+	struct fp_rule *r;
 	unsigned long cookie;
 	struct fp_bind *b;
 	struct us48_port *p;
-	u32 prio;
-	u8 slice;
-	u8 ctr;				/* counter within the slice, 0..255 */
-	u32 tcam[TCAM_W], gmask[3], pol[POL_W];
 	u64 pkts, bytes;		/* HW totals at the last stats query */
 	unsigned long lastused;
 };
@@ -88,7 +108,7 @@ struct fp_unit {
 	bool ready;
 	struct list_head rules[FP_NSLICE];
 	DECLARE_BITMAP(ctr_used, FP_ENT * FP_NSLICE);
-	int n[FP_NSLICE];
+	int n[FP_NSLICE];		/* entries in use */
 };
 
 static struct fp_unit fp_u[2];		/* by modid */
@@ -194,7 +214,7 @@ static int fp_unit_setup(struct us48_cmic *u)
 	for (s = 0; s < FP_NSLICE; s++)
 		INIT_LIST_HEAD(&f->rules[s]);
 	f->ready = true;
-	dev_info(u->dev, "fp: slices keyed: 0 system, 1 IPv4, 2 MAC\n");
+	dev_info(u->dev, "fp: slices keyed: 0 system, 1 IPv4, 2 MAC, 3 QoS\n");
 	return 0;
 }
 
@@ -203,13 +223,15 @@ static u32 ctr_addr(const struct fp_rule *r)
 	return FP_COUNTER(FP_PHYS(r->slice) * FP_ENT + r->ctr);
 }
 
-/* Entry r at slice index i: TCAM invalid first so no packet sees r's key with the old policy. */
-static int fp_write(struct us48_cmic *u, struct fp_rule *r, int i)
+/* Entry at slice index i: TCAM invalid first so no packet sees the key with the old policy. */
+static int fp_write(struct us48_cmic *u, int slice, int i, u32 *tcam, u32 *pol)
 {
-	u32 hw = FP_PHYS(r->slice) * FP_ENT + i, zero[TCAM_W] = {};
+	u32 hw = FP_PHYS(slice) * FP_ENT + i, zero[TCAM_W] = {}, g[3] = {};
 
-	return mwr(u, FP_TCAM(hw), zero, TCAM_W) ?: mwr(u, FP_POLICY(hw), r->pol, POL_W) ?:
-	       mwr(u, FP_GMASK(hw), r->gmask, 3) ?: mwr(u, FP_TCAM(hw), r->tcam, TCAM_W);
+	dm_to_xy(g, 1, 38, 37);		/* IPBM don't care; VALID still required (SDK trx field.c, HR2) */
+	bput(g, 0, 1, 1);
+	return mwr(u, FP_TCAM(hw), zero, TCAM_W) ?: mwr(u, FP_POLICY(hw), pol, POL_W) ?:
+	       mwr(u, FP_GMASK(hw), g, 3) ?: mwr(u, FP_TCAM(hw), tcam, TCAM_W);
 }
 
 static int fp_clear(struct us48_cmic *u, int slice, int i)
@@ -219,33 +241,83 @@ static int fp_clear(struct us48_cmic *u, int slice, int i)
 	return mwr(u, FP_TCAM(hw), z, TCAM_W) ?: mwr(u, FP_GMASK(hw), z, 3) ?: mwr(u, FP_POLICY(hw), z, POL_W);
 }
 
-/* Rewrite entries from index `from` to the end of the slice list (after an insert or delete). */
-static int fp_rewrite(struct us48_cmic *u, int slice, int from, bool down)
+/* Aligned lport blocks that cover lports exactly: port value and 6-bit port mask each. At most 16. */
+static int fp_cover(u32 lports, u8 *val, u8 *msk)
+{
+	int n = 0, lp = 0, sz;
+
+	while (lp < 32) {
+		if (!(lports & BIT(lp))) {
+			lp++;
+			continue;
+		}
+		for (sz = 32; sz > 1; sz >>= 1)
+			if (!(lp & (sz - 1)) && ((u64)lports >> lp & (BIT_ULL(sz) - 1)) == BIT_ULL(sz) - 1)
+				break;
+		val[n] = lp;
+		msk[n++] = 0x3f & ~(sz - 1);
+		lp += sz;
+	}
+	return n;
+}
+
+/* Rule r at its new place (nidx): an entry per port block, each with r's policy and counter. */
+static int fp_write_rule(struct us48_cmic *u, struct fp_rule *r)
+{
+	u32 t[TCAM_W], pol[POL_W];
+	u8 val[16], msk[16];
+	int k, n = fp_cover(r->lports, val, msk), ret = 0;
+
+	memcpy(pol, r->pol, sizeof(pol));
+	bput(pol, P_CTR_MODE, 3, 1 + (r->ctr & 1));
+	bput(pol, P_CTR_IDX, 7, r->ctr >> 1);
+	pol_parity(pol);
+	for (k = 0; k < n && !ret; k++) {
+		memcpy(t, r->dm, sizeof(t));
+		kput(t, Q_SRCPORT, 15, (u->modid & 0xff) << 6 | val[k], 0x7fc0 | msk[k]);
+		dm_to_xy(t, 2, 236, 234);
+		bput(t, 0, 2, 3);
+		ret = fp_write(u, r->slice, r->nidx + k, t, pol);
+	}
+	if (!ret) {
+		r->idx = r->nidx;
+		r->nent = r->nnent;
+		r->dirty = false;
+	}
+	return ret;
+}
+
+/*
+ * Slice laid out again in list order, fp_cover entries per rule; rules that moved or changed are written. -ENOSPC
+ * (nothing written) past FP_CAP. Rules that move up or keep their entries go first-to-last, the others last-to-first:
+ * a rule overwrites only entries already moved or freed, so every rule stays in hardware throughout.
+ */
+static int fp_layout(struct us48_cmic *u, int slice)
 {
 	struct fp_unit *f = &fp_u[u->modid];
+	u8 val[16], msk[16];
 	struct fp_rule *r;
-	int i = 0, n = f->n[slice], ret;
+	int n = 0, ret = 0;
 
-	if (down) {	/* insert: last first, so each entry is present at some index throughout */
-		i = n - 1;
-		list_for_each_entry_reverse(r, &f->rules[slice], node) {
-			if (i < from)
-				break;
-			ret = fp_write(u, r, i--);
-			if (ret)
-				return ret;
-		}
-		return 0;
-	}
 	list_for_each_entry(r, &f->rules[slice], node) {
-		if (i >= from) {
-			ret = fp_write(u, r, i);
-			if (ret)
-				return ret;
-		}
-		i++;
+		r->nidx = n;
+		r->nnent = fp_cover(r->lports, val, msk);
+		r->dirty |= r->nidx != r->idx || r->nnent != r->nent;
+		n += r->nnent;
 	}
-	return fp_clear(u, slice, n);
+	if (n > FP_CAP)
+		return -ENOSPC;
+	list_for_each_entry(r, &f->rules[slice], node)
+		if (!ret && r->dirty && (r->nidx < r->idx || (r->nidx == r->idx && r->nnent <= r->nent)))
+			ret = fp_write_rule(u, r);
+	list_for_each_entry_reverse(r, &f->rules[slice], node)
+		if (!ret && r->dirty)
+			ret = fp_write_rule(u, r);
+	for (; !ret && f->n[slice] > n; f->n[slice]--)
+		ret = fp_clear(u, slice, f->n[slice] - 1);
+	if (!ret)
+		f->n[slice] = n;
+	return ret;
 }
 
 /* extack wants a literal */
@@ -253,9 +325,10 @@ static int fp_rewrite(struct us48_cmic *u, int slice, int from, bool down)
 
 #define FP_KEYS	(BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) | BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) | \
 		 BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) | BIT_ULL(FLOW_DISSECTOR_KEY_IPV4_ADDRS) | \
-		 BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) | BIT_ULL(FLOW_DISSECTOR_KEY_IP) | BIT_ULL(FLOW_DISSECTOR_KEY_TCP))
+		 BIT_ULL(FLOW_DISSECTOR_KEY_PORTS) | BIT_ULL(FLOW_DISSECTOR_KEY_IP) | BIT_ULL(FLOW_DISSECTOR_KEY_TCP) | \
+		 BIT_ULL(FLOW_DISSECTOR_KEY_VLAN))
 
-/* flower match -> TCAM key/mask + slice. */
+/* flower match -> TCAM key/mask (no port) + slice. */
 static int fp_key(struct flow_cls_offload *c, struct fp_rule *r)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(c);
@@ -265,7 +338,7 @@ static int fp_key(struct flow_cls_offload *c, struct fp_rule *r)
 	u16 et = 0, etm = 0;
 
 	if (used & ~FP_KEYS)
-		return fp_reject(c, "us48 fp: match key not offloadable (EtherType, MACs, IPv4 5-tuple, TOS, TCP flags only)");
+		return fp_reject(c, "us48 fp: match key not offloadable (EtherType, MACs, VLAN ID, IPv4 5-tuple, TOS, TCP flags only)");
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
 		flow_rule_match_basic(rule, &basic);
 		et = ntohs(basic.key->n_proto);
@@ -283,27 +356,35 @@ static int fp_key(struct flow_cls_offload *c, struct fp_rule *r)
 
 		flow_rule_match_eth_addrs(rule, &m);
 		mac = !is_zero_ether_addr(m.mask->src) || !is_zero_ether_addr(m.mask->dst);
-		kput(r->tcam, Q_SMAC, 48, ether_addr_to_u64(m.key->src), ether_addr_to_u64(m.mask->src));
-		kput(r->tcam, Q_DMAC, 48, ether_addr_to_u64(m.key->dst), ether_addr_to_u64(m.mask->dst));
+		kput(r->dm, Q_SMAC, 48, ether_addr_to_u64(m.key->src), ether_addr_to_u64(m.mask->src));
+		kput(r->dm, Q_DMAC, 48, ether_addr_to_u64(m.key->dst), ether_addr_to_u64(m.mask->dst));
+	}
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
+		struct flow_match_vlan m;
+
+		flow_rule_match_vlan(rule, &m);
+		if (m.mask->vlan_priority || m.mask->vlan_dei || (m.mask->vlan_tpid && m.key->vlan_tpid != htons(ETH_P_8021Q)))
+			return fp_reject(c, "us48 fp: VLAN match on the 802.1Q VLAN ID only");
+		kput(r->dm, Q_OVID, 12, m.key->vlan_id, m.mask->vlan_id);
 	}
 	if (basic.mask && basic.mask->ip_proto) {
-		kput(r->tcam, Q_PROTO, 8, basic.key->ip_proto, basic.mask->ip_proto);
+		kput(r->dm, Q_PROTO, 8, basic.key->ip_proto, basic.mask->ip_proto);
 		l3 = true;
 	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS)) {
 		struct flow_match_ipv4_addrs m;
 
 		flow_rule_match_ipv4_addrs(rule, &m);
-		kput(r->tcam, Q_SIP, 32, ntohl(m.key->src), ntohl(m.mask->src));
-		kput(r->tcam, Q_DIP, 32, ntohl(m.key->dst), ntohl(m.mask->dst));
+		kput(r->dm, Q_SIP, 32, ntohl(m.key->src), ntohl(m.mask->src));
+		kput(r->dm, Q_DIP, 32, ntohl(m.key->dst), ntohl(m.mask->dst));
 		l3 |= m.mask->src || m.mask->dst;
 	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
 		struct flow_match_ports m;
 
 		flow_rule_match_ports(rule, &m);
-		kput(r->tcam, Q_SPORT, 16, ntohs(m.key->src), ntohs(m.mask->src));
-		kput(r->tcam, Q_DPORT, 16, ntohs(m.key->dst), ntohs(m.mask->dst));
+		kput(r->dm, Q_SPORT, 16, ntohs(m.key->src), ntohs(m.mask->src));
+		kput(r->dm, Q_DPORT, 16, ntohs(m.key->dst), ntohs(m.mask->dst));
 		l3 |= m.mask->src || m.mask->dst;
 	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IP)) {
@@ -312,32 +393,28 @@ static int fp_key(struct flow_cls_offload *c, struct fp_rule *r)
 		flow_rule_match_ip(rule, &m);
 		if (m.mask->ttl)
 			return fp_reject(c, "us48 fp: TTL match not offloadable");
-		kput(r->tcam, Q_TOS, 8, m.key->tos, m.mask->tos);
+		kput(r->dm, Q_TOS, 8, m.key->tos, m.mask->tos);
 		l3 |= m.mask->tos;
 	}
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
 		struct flow_match_tcp m;
 
 		flow_rule_match_tcp(rule, &m);
-		kput(r->tcam, Q_TCP, 6, ntohs(m.key->flags), ntohs(m.mask->flags) & 0x3f);
+		kput(r->dm, Q_TCP, 6, ntohs(m.key->flags), ntohs(m.mask->flags) & 0x3f);
 		l3 |= m.mask->flags;
 	}
 	if (mac && l3)
 		return fp_reject(c, "us48 fp: MAC and IPv4 fields in one rule not offloadable (separate key slices)");
 	if (l3 && (etm != 0xffff || et != ETH_P_IP))
 		return fp_reject(c, "us48 fp: IPv4 fields need EtherType 0x0800");
-	/* slice 0 = IPv4 (F2 sel 0, IpType), slice 1 = L2 (F2 sel 5: EtherType, MACs) */
+	/* slice 0 = IPv4 (F2 sel 0, IpType), slice 1 = L2 (F2 sel 5: EtherType, MACs); fp_actions moves a QoS-only L2
+	 * rule to slice 2 */
 	r->slice = !l3;
 	if (l3)
-		kput(r->tcam, Q_IPTYPE, 4, 0, 0xe);
+		kput(r->dm, Q_IPTYPE, 4, 0, 0xe);
 	else
-		kput(r->tcam, Q_ETYPE_F2, 16, et, etm);
-	kput(r->tcam, Q_SRCPORT, 15, (r->p->u->modid & 0xff) << 6 | (r->p->cfg->lport & 0x3f), 0x7fff);
-	dm_to_xy(r->tcam, 2, 236, 234);
-	bput(r->tcam, 0, 2, 3);
-	dm_to_xy(r->gmask, 1, 38, 37);		/* IPBM don't care; VALID still required (SDK trx field.c, HR2) */
-	bput(r->gmask, 0, 1, 1);
-	return 0;
+		kput(r->dm, Q_ETYPE_F2, 16, et, etm);
+	return 0;	/* SrcPort, X/Y, VALID: fp_write_rule */
 }
 
 static void pol3(u32 *e, unsigned int r, unsigned int y, unsigned int g, unsigned int w, u64 v)
@@ -352,10 +429,12 @@ static int fp_actions(struct flow_cls_offload *c, struct fp_rule *r)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(c);
 	struct flow_action_entry *a;
-	struct us48_port *q;
-	int i;
+	struct us48_port *t;
+	u32 q;
+	int i, other = 0;
 
 	flow_action_for_each(i, a, &rule->action) {
+		other |= a->id != FLOW_ACTION_PRIORITY && a->id != FLOW_ACTION_RX_QUEUE_MAPPING;
 		switch (a->id) {
 		case FLOW_ACTION_ACCEPT:	/* DropCancel: also overrides a drop from the other slice */
 			pol3(r->pol, P_R_DROP, P_Y_DROP, P_G_DROP, 2, 2);
@@ -370,38 +449,45 @@ static int fp_actions(struct flow_cls_offload *c, struct fp_rule *r)
 		case FLOW_ACTION_REDIRECT:
 			if (!a->dev || !us48_is_port(a->dev))
 				return fp_reject(c, "us48 fp: redirect target is not a switch port");
-			q = netdev_priv(a->dev);
+			t = netdev_priv(a->dev);
 			bput(r->pol, P_G_REDIR, 3, 1);
-			bput(r->pol, P_REDIR, 15, (q->u->modid & 0x7f) << 6 | (q->cfg->lport & 0x3f));
+			bput(r->pol, P_REDIR, 15, (t->u->modid & 0x7f) << 6 | (t->cfg->lport & 0x3f));
 			break;
 		case FLOW_ACTION_PRIORITY:
-			if (a->priority > 7)
-				return fp_reject(c, "us48 fp: priority 0..7 only");
-			pol3(r->pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, 5);
-			pol3(r->pol, P_R_PRI, P_Y_PRI, P_G_PRI, 5, a->priority);
+		case FLOW_ACTION_RX_QUEUE_MAPPING:	/* skbedit queue_mapping N skip_sw: egress queue N (measured 2026-12-18) */
+			q = a->id == FLOW_ACTION_PRIORITY ? a->priority : a->rx_queue;
+			if (q > 7)
+				return fp_reject(c, "us48 fp: priority and queue 0..7 only");
+			if (bget(r->pol, P_G_CHPRI, 3))
+				return fp_reject(c, "us48 fp: one priority or queue_mapping per rule");
+			pol3(r->pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, a->id == FLOW_ACTION_PRIORITY ? 5 : 1);
+			pol3(r->pol, P_R_PRI, P_Y_PRI, P_G_PRI, 5, q);
 			break;
 		default:
-			return fp_reject(c, "us48 fp: action not offloadable (accept, drop, trap, redirect, priority)");
+			return fp_reject(c, "us48 fp: action not offloadable (accept, drop, trap, redirect, priority, queue_mapping)");
 		}
 	}
-	bput(r->pol, P_CTR_MODE, 3, 1 + (r->ctr & 1));
-	bput(r->pol, P_CTR_IDX, 7, r->ctr >> 1);
-	pol_parity(r->pol);
+	/* A rule that only sets a priority or queue goes to a slice of its own (stock FASTPATH: QoS and ACLs are separate
+	 * groups). In the MAC slice it was the first hit and hid the MAC ACL rules after it (measured 2026-12-18). */
+	if (r->slice == 1 && !other && i)
+		r->slice = 2;
 	return 0;
 }
 
-static struct fp_rule *fp_find(unsigned long cookie, struct fp_bind *b)
+static struct fp_memb *fp_find(unsigned long cookie, struct fp_bind *b)
 {
 	struct fp_unit *f = &fp_u[b->p->u->modid];
 	struct fp_rule *r;
+	struct fp_memb *m;
 	int s;
 
 	if (!f->ready)
 		return NULL;
 	for (s = 0; s < FP_NSLICE; s++)
 		list_for_each_entry(r, &f->rules[s], node)
-			if (r->cookie == cookie && r->b == b)
-				return r;
+			list_for_each_entry(m, &r->membs, node)
+				if (m->cookie == cookie && m->b == b)
+					return m;
 	return NULL;
 }
 
@@ -410,42 +496,30 @@ static int fp_add(struct fp_bind *b, struct flow_cls_offload *c)
 	struct us48_port *p = b->p;
 	struct us48_cmic *u = p->u;
 	struct fp_unit *f = &fp_u[u->modid];
+	struct fp_rule *r, *x, *same = NULL;
 	struct list_head *pos;
-	struct fp_rule *r, *x;
-	u32 zero[3] = {};
-	int i = 0, ctr, ret;
+	struct fp_memb *m;
+	u32 lp = BIT(p->cfg->lport), e[3] = {};
+	int nprio = 0, ctr, ret;
 
 	if (b->dead)
 		return fp_reject(c, "us48 fp: port left this namespace, rebind");
 	if (fp_find(c->cookie, b))
 		return -EEXIST;
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
-	if (!r)
-		return -ENOMEM;
-	r->cookie = c->cookie;
-	r->b = b;
-	r->p = p;
+	ret = -ENOMEM;
+	if (!m || !r)
+		goto free;
+	m->cookie = c->cookie;
+	m->b = b;
+	m->p = p;
+	m->lastused = jiffies;
+	INIT_LIST_HEAD(&r->membs);
 	r->prio = c->common.prio;
-	r->lastused = jiffies;
-	ret = fp_key(c, r);
-	if (ret)
-		goto free;
-	if (f->n[r->slice] >= FP_CAP) {
-		ret = fp_reject(c, "us48 fp: slice full (128 rules)");
-		goto free;
-	}
-	/* one counter pair per rule, even slot: the odd slot (mode 2) mapping is unverified on HR2 */
-	for (ctr = FP_ENT * r->slice; ctr < FP_ENT * (r->slice + 1) && test_bit(ctr, f->ctr_used); ctr += 2)
-		;
-	if (ctr >= FP_ENT * (r->slice + 1)) {
-		ret = fp_reject(c, "us48 fp: no free counter (128 per slice)");
-		goto free;
-	}
-	r->ctr = ctr - FP_ENT * r->slice;
-	ret = fp_actions(c, r);
-	if (ret)
-		goto free;
-	ret = mwr(u, ctr_addr(r), zero, 3);
+	r->lports = lp;
+	r->idx = -1;
+	ret = fp_key(c, r) ?: fp_actions(c, r);
 	if (ret)
 		goto free;
 	/* after every rule of lower or equal prio: equal prio keeps insertion order (nft chain order) */
@@ -453,66 +527,105 @@ static int fp_add(struct fp_bind *b, struct flow_cls_offload *c)
 	list_for_each_entry(x, &f->rules[r->slice], node) {
 		if (x->prio > r->prio)
 			break;
+		if (x->prio == r->prio) {
+			nprio++;
+			same = x;
+		}
 		pos = &x->node;
-		i++;
 	}
-	list_add(&r->node, pos);
-	f->n[r->slice]++;
-	ret = fp_rewrite(u, r->slice, i, true);
-	if (ret) {
-		list_del(&r->node);
-		f->n[r->slice]--;
-		fp_rewrite(u, r->slice, i, false);
-		goto free;
+	if (nprio == 1 && !(same->lports & lp) && !memcmp(same->dm, r->dm, sizeof(r->dm)) &&
+	    !memcmp(same->pol, r->pol, sizeof(r->pol))) {
+		same->lports |= lp;
+		same->dirty = true;
+		ret = fp_layout(u, same->slice);
+		if (ret) {
+			same->lports &= ~lp;
+			fp_layout(u, same->slice);
+			goto full;
+		}
+		kfree(r);
+		r = same;
+		mrd(u, ctr_addr(r), e, 3);	/* this port's stats start at the rule's count now */
+		m->pkts = bget(e, 0, 29);
+		m->bytes = bget(e, 29, 35);
+	} else {
+		/* one counter pair per rule, even slot: the odd slot (mode 2) mapping is unverified on HR2 */
+		for (ctr = 0; ctr < 2 * FP_CAP && test_bit(r->slice * FP_ENT + ctr, f->ctr_used); ctr += 2)
+			;
+		ret = -ENOSPC;
+		if (ctr >= 2 * FP_CAP)
+			goto full;
+		r->ctr = ctr;
+		ret = mwr(u, ctr_addr(r), e, 3);
+		if (ret)
+			goto free;
+		list_add(&r->node, pos);
+		ret = fp_layout(u, r->slice);
+		if (ret) {
+			list_del(&r->node);
+			fp_layout(u, r->slice);
+			goto full;
+		}
+		set_bit(r->slice * FP_ENT + ctr, f->ctr_used);
 	}
-	set_bit(ctr, f->ctr_used);
-	netdev_dbg(p->ndev, "fp: rule %lx prio %u at slice %u index %d\n", r->cookie, r->prio, r->slice, i);
+	m->r = r;
+	list_add_tail(&m->node, &r->membs);
+	netdev_dbg(p->ndev, "fp: rule %lx prio %u slice %u: %d entries at %d, lports %x\n", m->cookie, r->prio,
+		   r->slice, r->nent, r->idx, r->lports);
 	return 0;
+full:
+	if (ret == -ENOSPC)
+		ret = fp_reject(c, "us48 fp: slice full (64 TCAM entries)");
 free:
 	kfree(r);
+	kfree(m);
 	return ret;
 }
 
-static int fp_del_rule(struct us48_cmic *u, struct fp_rule *r)
+/* A tc rule out: its port leaves the rule, the rule goes with its last port. */
+static int fp_del_memb(struct us48_cmic *u, struct fp_memb *m)
 {
 	struct fp_unit *f = &fp_u[u->modid];
-	struct fp_rule *x;
-	int i = 0, ret;
+	struct fp_rule *r = m->r;
+	int slice = r->slice, ret;
 
-	list_for_each_entry(x, &f->rules[r->slice], node) {
-		if (x == r)
-			break;
-		i++;
+	r->lports &= ~BIT(m->p->cfg->lport);
+	r->dirty = true;
+	list_del(&m->node);
+	kfree(m);
+	if (list_empty(&r->membs)) {
+		list_del(&r->node);
+		clear_bit(slice * FP_ENT + r->ctr, f->ctr_used);
+		kfree(r);
 	}
-	list_del(&r->node);
-	f->n[r->slice]--;
-	ret = fp_rewrite(u, r->slice, i, false);
-	clear_bit(r->slice * FP_ENT + r->ctr, f->ctr_used);
-	kfree(r);
+	ret = fp_layout(u, slice);
+	/* ponytail: a port out can need more entries (a block splits); with the slice full the rule keeps it */
+	if (ret == -ENOSPC)
+		dev_warn(u->dev, "fp: slice %d full, a removed rule still matches its port\n", slice);
 	return ret;
 }
 
 static int fp_stats(struct fp_bind *b, struct flow_cls_offload *c)
 {
-	struct fp_rule *r = fp_find(c->cookie, b);
+	struct fp_memb *m = fp_find(c->cookie, b);
 	u64 pk, by, dp, db;
 	u32 e[3];
 	int ret;
 
-	if (!r)
+	if (!m)
 		return -ENOENT;
-	ret = mrd(b->p->u, ctr_addr(r), e, 3);
+	ret = mrd(b->p->u, ctr_addr(m->r), e, 3);
 	if (ret)
 		return ret;
 	pk = bget(e, 0, 29);
 	by = bget(e, 29, 35);
-	dp = (pk - r->pkts) & GENMASK_ULL(28, 0);
-	db = (by - r->bytes) & GENMASK_ULL(34, 0);
-	r->pkts = pk;
-	r->bytes = by;
+	dp = (pk - m->pkts) & GENMASK_ULL(28, 0);
+	db = (by - m->bytes) & GENMASK_ULL(34, 0);
+	m->pkts = pk;
+	m->bytes = by;
 	if (dp)
-		r->lastused = jiffies;
-	flow_stats_update(&c->stats, db, dp, 0, r->lastused, FLOW_ACTION_HW_STATS_IMMEDIATE);
+		m->lastused = jiffies;
+	flow_stats_update(&c->stats, db, dp, 0, m->lastused, FLOW_ACTION_HW_STATS_IMMEDIATE);
 	return 0;
 }
 
@@ -559,7 +672,7 @@ static int fp_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 	struct flow_cls_offload *c = type_data;
 	struct fp_bind *b = cb_priv;
 	struct us48_port *p = b->p;
-	struct fp_rule *r;
+	struct fp_memb *m;
 	int ret;
 
 	if (type == TC_SETUP_CLSMATCHALL) {
@@ -578,8 +691,8 @@ static int fp_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 		ret = fp_unit_setup(p->u) ?: fp_add(b, c);
 		break;
 	case FLOW_CLS_DESTROY:
-		r = fp_find(c->cookie, b);
-		ret = r ? fp_del_rule(p->u, r) : -ENOENT;
+		m = fp_find(c->cookie, b);
+		ret = m ? fp_del_memb(p->u, m) : -ENOENT;
 		break;
 	case FLOW_CLS_STATS:
 		ret = fp_stats(b, c);
@@ -595,15 +708,20 @@ static int fp_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 static void fp_flush(struct us48_cmic *u, struct fp_bind *b, struct us48_port *p)
 {
 	struct fp_unit *f = &fp_u[u->modid];
-	struct fp_rule *r, *t;
+	struct fp_rule *r;
+	struct fp_memb *m;
 	int s;
 
 	if (!f->ready)
 		return;
+again:	/* ponytail: a rescan per tc rule out (its rule may go with it), at most 64 rules */
 	for (s = 0; s < FP_NSLICE; s++)
-		list_for_each_entry_safe(r, t, &f->rules[s], node)
-			if ((!b || r->b == b) && (!p || r->p == p))
-				fp_del_rule(u, r);
+		list_for_each_entry(r, &f->rules[s], node)
+			list_for_each_entry(m, &r->membs, node)
+				if ((!b || m->b == b) && (!p || m->p == p)) {
+					fp_del_memb(u, m);
+					goto again;
+				}
 }
 
 static void fp_cb_release(void *cb_priv)
@@ -697,25 +815,23 @@ static const struct { u64 dmac, mask; u8 pri; } fp_sys[] = {
 
 int us48_fp_sys_init(struct us48_cmic *u)
 {
-	struct fp_rule r;
+	u32 t[TCAM_W], pol[POL_W];
 	int i, ret;
 
 	mutex_lock(&fp_mutex);
 	ret = fp_unit_setup(u);
 	for (i = 0; !ret && i < ARRAY_SIZE(fp_sys); i++) {
-		memset(&r, 0, sizeof(r));
-		r.slice = FP_SYS_SLICE;
-		kput(r.tcam, Q_DMAC, 48, fp_sys[i].dmac, fp_sys[i].mask);
-		dm_to_xy(r.tcam, 2, 236, 234);
-		bput(r.tcam, 0, 2, 3);
-		dm_to_xy(r.gmask, 1, 38, 37);
-		bput(r.gmask, 0, 1, 1);
-		pol3(r.pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, 5);
-		pol3(r.pol, P_R_PRI, P_Y_PRI, P_G_PRI, 5, fp_sys[i].pri);
-		bput(r.pol, P_CTR_MODE, 3, 1);
-		bput(r.pol, P_CTR_IDX, 7, i);
-		pol_parity(r.pol);
-		ret = fp_write(u, &r, i);
+		memset(t, 0, sizeof(t));
+		memset(pol, 0, sizeof(pol));
+		kput(t, Q_DMAC, 48, fp_sys[i].dmac, fp_sys[i].mask);
+		dm_to_xy(t, 2, 236, 234);
+		bput(t, 0, 2, 3);
+		pol3(pol, P_R_CHPRI, P_Y_CHPRI, P_G_CHPRI, 3, 5);
+		pol3(pol, P_R_PRI, P_Y_PRI, P_G_PRI, 5, fp_sys[i].pri);
+		bput(pol, P_CTR_MODE, 3, 1);
+		bput(pol, P_CTR_IDX, 7, i);
+		pol_parity(pol);
+		ret = fp_write(u, FP_SYS_SLICE, i, t, pol);
 	}
 	mutex_unlock(&fp_mutex);
 	return ret;

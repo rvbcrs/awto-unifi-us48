@@ -118,7 +118,9 @@ def main():
     for k, v in exp.items():
         assert j[k] == v, (k, j[k], v)
     # storm control 0x8, LLDP-MED 0x10, STP 0x40, port security 0x200, loop protection (keepalive) 0x100000
-    assert j["switch_caps"]["feature_caps"] == 0x10037c and j["switch_caps"]["vlan_caps"] == 6, j["switch_caps"]
+    assert j["switch_caps"]["feature_caps"] == 0x1003fc and j["switch_caps"]["vlan_caps"] == 7, j["switch_caps"]
+    acl = {k: j["switch_caps"].get(k) for k in ("max_global_acls", "max_custom_ip_acls", "max_custom_mac_acls")}
+    assert acl == {"max_global_acls": 2, "max_custom_ip_acls": 6, "max_custom_mac_acls": 6}, j["switch_caps"]
     assert j["switch_caps"]["max_mirror_sessions"] == 1 and j["switch_caps"]["max_aggregate_sessions"] == 26, j["switch_caps"]
     assert not {"default", "state", "locating", "inform_url", "inform_ip", "cfgversion"} & set(j), "informd adds these"
     assert j["sys_stats"]["mem_total"] == 250000 * 1024 and j["sys_stats"]["loadavg_1"] == "0.42"

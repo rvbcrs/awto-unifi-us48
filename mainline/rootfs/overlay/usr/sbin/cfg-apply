@@ -37,7 +37,13 @@
 # matchall + mirred on the source port, offloaded) and link aggregation (opmode=aggregate + lag: bond lag<lag>, 802.3ad
 # LACP, a br0 port that the driver makes an ASIC trunk group; the VLAN, isolation and STP settings of its lowest port
 # are the bond's) and IGMP snooping (switch.vlan.<i>.igmp_*: the bridge snoops IGMP/MLD for all networks when one has
-# it on, the driver puts the groups in the ASIC; UnifiFW docs/MCAD_INFORM_PROTOCOL.md 21). Everything else that is new or
+# it on, the driver puts the groups in the ASIC; UnifiFW docs/MCAD_INFORM_PROTOCOL.md 21) and DHCP guard
+# (switch.dhcp_snoop.status + switch.dhcp_guard.N.server/vlan: DHCP server replies in a guarded VLAN pass only from its
+# servers, as tc flower rules on every bridge port that the field processor runs) and per-VLAN QoS (switch.qos.<i>.match.vlan
+# + .mark.queue: IPv4 frames of the VLAN leave through that egress queue, the field processor's new-COS action) and ACLs
+# (switch.acl.ip.N, then switch.acl.network.N: IPv4 between two subnets dropped both ways, then switch.acl.mac.N, the
+# order of stock ubntbox; deny = drop, permit = ends the list; device isolation is not applied; UnifiFW
+# docs/MCAD_INFORM_PROTOCOL.md 22). Everything else that is new or
 # changed is listed as "not applied: <key pattern>" (a management VLAN other than 1: ge1 is a port of its own whose
 # ASIC VLAN drops other tags, see UnifiFW docs/MCAD_INFORM_PROTOCOL.md 19; LLDP-MED off per port or with topology
 # notifications: lldpd has neither).
@@ -47,8 +53,9 @@
 # untagged for VLAN 1 and tagged for the others, which every port carries by default. A port with a
 # profile other than "all" gets switch.vlan.<i>.port.<N>.mode=untagged|tagged|exclude (voice = tagged)
 # and switch.port.<N>.pvid (native VLAN, only when not 1). The membership is kept as bridge VLAN
-# entries on the bridged ports; the bridge filters (vlan_filtering 1) only while some port differs
-# from the default, else the bridge stays VLAN-unaware and passes every tag, as the default does.
+# entries on the bridged ports. The bridge filters (vlan_filtering 1) as soon as there is a network other
+# than VLAN 1 or a port differs from the default: on a VLAN-unaware bridge the ASIC drops every tagged
+# frame (the bridge is one ASIC VLAN of its own), so only a bridge with VLAN 1 alone stays VLAN-unaware.
 # Which keys the controller sends depends on switch_caps.feature_caps in the inform payload
 # (UnifiFW docs/MCAD_INFORM_PROTOCOL.md 14).
 #
@@ -96,6 +103,68 @@ wr() {	# file, content
 }
 port_if() { for i in ge$1 xe$1; do [ -e "$NET/$i" ] && { echo "$i"; return; }; done; echo "ge$1"; }
 tif() { case $1 in lag*) echo "$1" ;; *) port_if "$1" ;; esac; }	# bridge-op target: a port number or a bond
+dhcpg() {	# add|del <if> <aware 0|1> <vid>:<server>,...: DHCP guard rules of one port, tc prefs 100 up; per VLAN its
+	# servers (accept), then a drop of every other DHCP server reply (UDP 67 -> 68). Offloaded to the field processor
+	# (skip_sw); a VLAN-unaware bridge has VLAN 1 alone, so there the rules match no VLAN
+	ga=$1 gi=$2 gw=$3; shift 3; gp=100
+	[ "$ga" = add ] && run tc qdisc replace dev "$gi" clsact
+	for gg; do
+		for gs in $(echo "${gg#*:}" | tr , ' ') -; do
+			if [ "$ga" = del ]; then run tc filter del dev "$gi" ingress pref $gp
+			elif [ "$gw" = 1 ] && [ "$gs" = - ]; then
+				run tc filter add dev "$gi" ingress protocol 802.1q pref $gp flower skip_sw vlan_id "${gg%%:*}" vlan_ethtype ip \
+					ip_proto udp src_port 67 dst_port 68 action drop
+			elif [ "$gw" = 1 ]; then
+				run tc filter add dev "$gi" ingress protocol 802.1q pref $gp flower skip_sw vlan_id "${gg%%:*}" vlan_ethtype ip \
+					src_ip "$gs" ip_proto udp src_port 67 dst_port 68 action pass
+			elif [ "$gs" = - ]; then
+				run tc filter add dev "$gi" ingress protocol ip pref $gp flower skip_sw ip_proto udp src_port 67 dst_port 68 action drop
+			else
+				run tc filter add dev "$gi" ingress protocol ip pref $gp flower skip_sw src_ip "$gs" ip_proto udp src_port 67 \
+					dst_port 68 action pass
+			fi
+			gp=$((gp + 1))
+		done
+	done
+}
+qos() {	# add|del <if> <aware 0|1> <vid>:<queue> ...: per-VLAN QoS rules of one port, tc prefs 200 up (stock: IPv4 frames of
+	# the VLAN to that egress queue). skbedit queue_mapping = the field processor's new COS (egress queue); the internal
+	# priority, and with it the CPU queue, stays. A VLAN-unaware bridge has VLAN 1 alone: no VLAN match
+	qa=$1 qi=$2 qw=$3; shift 3; qp=200
+	[ "$qa" = add ] && run tc qdisc replace dev "$qi" clsact
+	for qq; do
+		if [ "$qa" = del ]; then run tc filter del dev "$qi" ingress pref $qp
+		elif [ "$qw" = 1 ]; then
+			run tc filter add dev "$qi" ingress protocol 802.1q pref $qp flower skip_sw vlan_id "${qq%:*}" vlan_ethtype ip \
+				action skbedit queue_mapping "${qq#*:}" skip_sw
+		else run tc filter add dev "$qi" ingress protocol ip pref $qp flower skip_sw action skbedit queue_mapping "${qq#*:}" skip_sw
+		fi
+		qp=$((qp + 1))
+	done
+}
+acl() {	# add|del <if> <aware 0|1> <rule> ...: ACL rules of one port in order, tc prefs 300 up. Rules (awk acls, checked):
+	# n,<src>,<dst> (network isolation), i,<d|p>,<ip|tcp|udp>,<src>,<sport>,<dst>,<dport>, m,<d|p>,<vid>,<src mac/mask>,
+	# <dst mac/mask>; - = any. d = drop; p = no action: the frame matches, the rest of its list (one key slice) does not
+	# apply, and a drop from the other list stays
+	aa=$1 ai=$2 aw=$3 aI=$IFS; shift 3; ap=300
+	[ "$aa" = add ] && run tc qdisc replace dev "$ai" clsact
+	for ar; do
+		if [ "$aa" = del ]; then run tc filter del dev "$ai" ingress pref $ap; ap=$((ap + 1)); continue; fi
+		IFS=,; set -- $ar; IFS=$aI
+		ak="protocol ip" af=
+		case $1 in
+		n) af="src_ip $2 dst_ip $3 action drop" ;;
+		i)	[ "$3" = ip ] || af="ip_proto $3"
+			[ "$4" = - ] || af="$af src_ip $4"; [ "$6" = - ] || af="$af dst_ip $6"
+			[ "$5" = - ] || af="$af src_port $5"; [ "$7" = - ] || af="$af dst_port $7" ;;
+		m)	ak="protocol all"; [ "$3" = - ] || { ak="protocol 802.1q"; af="vlan_id $3"; }
+			[ "$4" = - ] || af="$af src_mac $4"; [ "$5" = - ] || af="$af dst_mac $5" ;;
+		esac
+		[ "$1" != n ] && [ "$2" = d ] && af="$af action drop"
+		run tc filter add dev "$ai" ingress $ak pref $ap flower skip_sw $af
+		ap=$((ap + 1))
+	done
+}
 bridged() {	# port or bond, what: true when it is a bridge port, else says once per target and what that it is not
 	i=$(tif "$1")
 	[ -e "$NET/$i/brport" ] && return 0
@@ -174,9 +243,15 @@ function mem(A, M,   k, a, i, v, p, m, pv, n) {	# A -> M[port, vid] = bridge vla
 	}
 	if (!n) for (p in P) { M[p, 1] = "+pvid untagged"; U[1] = 1 }	# no VLAN list (boot, vlan_caps 0): the bridge default
 }
-function filt(A,   k) {	# 1 when some port differs from "all": the bridge must filter
-	for (k in A)
+function filt(A,   k, a) {	# 1 when the bridge must filter: a port differs from "all", or a network other than VLAN 1
+	# exists (a VLAN-unaware bridge is one ASIC VLAN of its own, on which the ASIC drops every tagged frame)
+	for (k in A) {
 		if (k ~ /^switch\.vlan\.[0-9]+\.port\.[0-9]+\.mode$/ || (k ~ /^switch\.port\.[0-9]+\.pvid$/ && A[k] ~ /^[0-9]+$/ && A[k] + 0 != 1)) return 1
+		if (k ~ /^switch\.vlan\.[0-9]+\.id$/ && A[k] ~ /^[0-9]+$/ && A[k] + 0 > 1 && A[k] + 0 <= 4094) {
+			split(k, a, "[.]")
+			if (g(A, "switch.vlan." a[3] ".status", "enabled") == "enabled") return 1
+		}
+	}
 	return 0
 }
 function keys(A, report,   i, b, t, v, c, s) {	# valid site SSH keys as "type base64 comment|..."; options never pass
@@ -294,6 +369,104 @@ function igmp(A, report,   k, a, n, q, f, i, r, m, x, v) {	# "off" | "on <querie
 	for (k = 1; k <= 3; k++)
 		if (a[k] !~ /^[0-9]+$/ || a[k] + 0 < 1 || a[k] + 0 > 3600) { if (report) out("bad", 0, "IGMP snooping setting " a[k]); return "bad" }
 	return "on " (q + 0) " " (r + 0) " " (m + 0) " " (x + 0) " " (f + 0)
+}
+function dhcpg(A, report,   i, b, s, v, o, G, aw, r) {	# DHCP guard: "<VLAN-aware 0|1> <vid>:<server>,<server> ..."
+	# (VIDs ascending, servers in guard order), "" = off. A bad entry is left out; a VLAN with no good server stays unguarded
+	if (g(A, "switch.dhcp_snoop.status", "disabled") != "enabled") return ""
+	aw = filt(A)
+	for (i = 1; i <= 64; i++) {
+		b = "switch.dhcp_guard." i "."
+		if (!((b "server") in A) || g(A, b "status", "enabled") != "enabled") continue
+		s = A[b "server"]; v = g(A, b "vlan", "1")
+		if (s !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || split(s, o, ".") != 4 || o[1] > 255 || o[2] > 255 || o[3] > 255 || o[4] > 255) {
+			if (report) out("bad", 0, "DHCP guard server " s); continue
+		}
+		if (v !~ /^[0-9]+$/ || v + 0 < 1 || v + 0 > 4094) { if (report) out("bad", 0, "DHCP guard VLAN " v); continue }
+		v += 0
+		if (!aw && v != 1) continue	# a VLAN-unaware bridge passes untagged frames only (VLAN 1)
+		G[v] = G[v] (G[v] == "" ? "" : ",") s
+	}
+	for (v = 1; v <= 4094; v++) if (v in G) r = r " " v ":" G[v]
+	return r == "" ? "" : aw r
+}
+function qos(A, report,   i, b, q, v, D, aw, r) {	# per-VLAN QoS: "<VLAN-aware 0|1> <vid>:<queue> ..." in entry order, ""
+	# = none; a bad entry is left out, a VID already listed too (its frames match the first rule)
+	aw = filt(A)
+	for (i = 1; i <= 64; i++) {
+		b = "switch.qos." i "."
+		if (!((b "match.vlan") in A)) continue
+		v = A[b "match.vlan"]; q = g(A, b "mark.queue", "")
+		if (v !~ /^[0-9]+$/ || v + 0 < 1 || v + 0 > 4094) { if (report) out("bad", 0, "QoS VLAN " v); continue }
+		if (q !~ /^[0-7]$/) { if (report) out("bad", 0, "QoS queue " q); continue }
+		v += 0
+		if ((!aw && v != 1) || (v in D)) continue
+		D[v] = 1; r = r " " v ":" q
+	}
+	return r == "" ? "" : aw r
+}
+function acls(A, report,   i, b, r, a, t, x, y, sp, dp, v, aw) {	# ACL rules for the acl helper: "<VLAN-aware 0|1> <rule> ..."
+	# (the custom IP entries, network isolation, the custom MAC entries, each in index order: the order of stock ubntbox
+	# 7.1.26, where a custom IP permit makes an exception to isolation), "" = none; a bad entry is left out
+	aw = filt(A)
+	for (i = 1; i <= 64; i++) {
+		b = "switch.acl.ip." i "."
+		if (!((b "action") in A)) continue
+		a = aact(A[b "action"], report); t = g(A, b "type", "ip"); sp = dp = "-"
+		if (t !~ /^(ip|tcp|udp)$/) { if (report) out("bad", 0, "ACL type " t); continue }
+		x = aip(g(A, b "src.ip", "any"), report); y = aip(g(A, b "dst.ip", "any"), report)
+		if (t != "ip") { sp = aport(A, b "src.", report); dp = aport(A, b "dst.", report) }
+		if (a != "" && x != "" && y != "" && sp != "" && dp != "") r = r " i," a "," t "," x "," sp "," y "," dp
+	}
+	for (i = 1; i <= 64; i++) {	# stock: seq 4096 + 2i and 4097 + 2i, after the IP entries; both directions
+		b = "switch.acl.network." i "."
+		if (!((b "source") in A)) continue
+		x = aip(A[b "source"], report); y = aip(g(A, b "destination", ""), report)
+		if (x != "" && y != "" && x != "-" && y != "-") r = r " n," x "," y " n," y "," x
+	}
+	for (i = 1; i <= 64; i++) {
+		b = "switch.acl.mac." i "."
+		if (!((b "action") in A)) continue
+		a = aact(A[b "action"], report); v = g(A, b "vlan", "any")
+		if (v == "any") v = "-"
+		else if (v !~ /^[0-9]+$/ || v + 0 < 1 || v + 0 > 4094) { if (report) out("bad", 0, "ACL VLAN " v); continue }
+		else if (!aw && v + 0 != 1) continue	# a VLAN-unaware bridge has VLAN 1 alone, and there no VLAN to match
+		else v = aw ? v + 0 : "-"
+		x = amac(A, b "src.", report); y = amac(A, b "dst.", report)
+		if (a != "" && x != "" && y != "") r = r " m," a "," v "," x "," y
+	}
+	return r == "" ? "" : aw r
+}
+function aact(s, report) {	# ACL action: d (deny) | p (permit) | "" (bad)
+	if (s == "deny") return "d"
+	if (s == "permit") return "p"
+	if (report) out("bad", 0, "ACL action " s)
+	return ""
+}
+function aip(s, report,   o) {	# ACL address: "-" (any) | a.b.c.d/n | "" (bad)
+	if (s == "any") return "-"
+	if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && split(s, o, /[.\/]/) == 5 && o[1] <= 255 && o[2] <= 255 && o[3] <= 255 && o[4] <= 255 && o[5] <= 32) return s
+	if (report) out("bad", 0, "ACL IP address " s)
+	return ""
+}
+function aport(A, p, report,   s) {	# src. / dst. port of an ACL IP entry: "-" (any) | port | "" (bad)
+	if ((p "port") in A) {
+		s = A[p "port"]
+		if (s ~ /^[0-9]+$/ && s + 0 >= 1 && s + 0 <= 65535) return s + 0
+		if (report) out("bad", 0, "ACL port " s)
+		return ""
+	}
+	s = g(A, p "port_range", "1-65535")
+	if (s == "1-65535" || s == "0-65535") return "-"
+	if (report) out("bad", 0, "ACL port range " s)	# the controller sends a range only for "any"
+	return ""
+}
+function amac(A, p, report,   m, k, x) {	# src. / dst. MAC of an ACL MAC entry: "-" (any) | mac/mask | "" (bad)
+	m = tolower(g(A, p "mac", "any")); k = tolower(g(A, p "mask", "ff:ff:ff:ff:ff:ff"))
+	if (m == "any" || k == "00:00:00:00:00:00") return "-"
+	x = "^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$"
+	if (m ~ x && k ~ x) return m "/" k
+	if (report) out("bad", 0, "ACL MAC " m "/" k)
+	return ""
 }
 function psec(A, b, p, report,   i, m, s) {	# "off" | "on[ mac ...]" in list order, MACs lower case; bad ones dropped
 	if (g(A, b "port-security", "") != "enabled") return "off"
@@ -413,6 +586,12 @@ END {
 	x = igmp(N, 1); y = igmp(O, 0)
 	if (x == "bad") x = y	# keep what runs
 	chg("igmp", 0, x, y == "bad" ? "off" : y)
+	x = dhcpg(N, 1); y = dhcpg(O, 0)
+	if (x != y) out("dhcpg", 0, x "|" y)
+	x = qos(N, 1); y = qos(O, 0)
+	if (x != y) out("qos", 0, x "|" y)
+	x = acls(N, 1); y = acls(O, 0)
+	if (x != y) out("acl", 0, x "|" y)
 	chg("mtu", 0, jumbo(N, 1), jumbo(O, 0))
 	x = y = ""
 	for (p = 1; p <= 64; p++) {
@@ -437,6 +616,8 @@ END {
 		# igmp; report suppression the bridge does not do (it forwards every report to the router ports)
 		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_(snooping|fastleave|maxresponse|mcrtrexpiretime|groupmembership|querier)$/) continue
 		if (k ~ /^switch\.vlan\.[0-9]+\.igmp_supression$/ && N[k] == "false") continue
+		if (k ~ /^switch\.(dhcp_snoop\.status|dhcp_guard\.[0-9]+\.(server|vlan|status)|qos\.[0-9]+\.(id|match\.vlan|mark\.queue))$/) continue
+		if (k ~ /^switch\.acl\.(network\.[0-9]+\.(name|source|destination)|ip\.[0-9]+\.(name|action|type|(src|dst)\.(ip|port|port_range))|mac\.[0-9]+\.(name|action|vlan|(src|dst)\.(mac|mask)))$/) continue
 		if (k ~ /^unifi\./ || k == "system.analytics.status") continue	# controller bookkeeping, nothing to apply
 		if (k == "switch.managementvlan" && N[k] == "1") continue	# = boot state
 		if ((k in O) && O[k] == N[k]) continue
@@ -550,6 +731,14 @@ while IFS=$TAB read -r op p v; do
 		for b in "$NET"/lag*; do [ -e "$b/brport" ] && run ip link set "${b##*/}" mtu "$v"; done	# bonds pass it to their ports
 		run ip link set "$BR" mtu 1500 ;;
 	ka) wr "$KAF" "$v" ;;	# loopd reads the list when it changes
+	dhcpg | qos | acl)	# v = "<new>|<old>", each "" (off) or "<aware> <vid>:<server>,..." / "<aware> <vid>:<queue> ..." /
+		# "<aware> <rule> ..." (awk-made, checked): on every bridge port (bond members included) the old rules go, the new
+		# ones come (shell function = op)
+		for n in $(seq 1 64); do
+			i=$(port_if "$n"); [ -e "$NET/$i/brport" ] || [ -e "$NET/$i/master" ] || continue
+			[ -n "${v#*|}" ] && $op del "$i" ${v#*|}
+			[ -n "${v%%|*}" ] && $op add "$i" ${v%%|*}
+		done ;;
 	igmp)	# v = "off" | "on <querier 0|1> <max response s> <membership s> <router expiry s> <fast leave 0|1>" (awk-made, numbers
 		# checked): the bridge snoops IGMP/MLD (times in centiseconds), the driver puts its groups in the ASIC (L2MC)
 		set -- $v

@@ -1163,13 +1163,15 @@ static int inform(const uint8_t key[16], char **msg)
 	FILE *p;
 
 	*msg = NULL;
-	if ((fd = http_connect(S.url, hostport, sizeof hostport, path, sizeof path, ip, sizeof ip)) < 0)
-		return -1;
+	/* status first: UniFi Network closes a connection that stays idle for about 5 s, and inform-status can take longer
+	   (6 s on a US-48, 2026-12-18) */
 	if ((p = popen(status_cmd, "r"))) {
 		status = read_all(p);
 		if (pclose(p) != 0)
 			free(status), status = NULL;
 	}
+	if ((fd = http_connect(S.url, hostport, sizeof hostport, path, sizeof path, ip, sizeof ip)) < 0)
+		return free(status), -1;
 	if (!status || !(body = payload(status, ip)) || parse_mac(mac_s = jget(status, "mac"), mac)) {
 		say("%s gave no JSON object with \"mac\"", status_cmd);
 	} else if ((pkt = pack(mac, key, S.gcm, body, strlen(body), &pn))) {

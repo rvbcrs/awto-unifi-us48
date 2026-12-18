@@ -125,17 +125,19 @@ def main():
     assert (t / "resolv.conf").read_text() == "nameserver 1.1.1.1\n"
     assert rc == 1, "a refused value is a failure"
 
-    # 5. VLAN networks 10 and 20, every port "all": bridged ports carry both tagged, the bridge stays VLAN-unaware
+    # 5. VLAN networks 10 and 20, every port "all": bridged ports carry both tagged, and the bridge filters (a VLAN-unaware
+    #    bridge is one ASIC VLAN of its own, so the ASIC would drop every tagged frame)
     vl = {"switch.vlan.1.status": "enabled", "switch.vlan.2.id": "10", "switch.vlan.2.mode": "tagged",
           "switch.vlan.2.status": "enabled", "switch.vlan.3.id": "20", "switch.vlan.3.mode": "tagged",
           "switch.vlan.3.status": "enabled"}
     vlans = base_cfg(**vl)
     rc, out, err, cmds = run(vlans, "-n", old=base)
-    assert out == [f"bridge vlan add dev ge{p} vid {v}" for p in range(2, 25) for v in (10, 20)], out
+    assert out == [f"bridge vlan add dev ge{p} vid {v}" for p in range(2, 25) for v in (10, 20)] + \
+        [f"write {net}/br0/bridge/vlan_filtering 1"], out
     assert err.count("not in a bridge") == 3 and "port 1: ge1 is not in a bridge" in err, err
 
     # 6. the three port profiles seen live (13.3 / 15): port 4 native vlan10 + block all, port 6 all but vlan10,
-    #    port 9 native vlan20 + all tagged. Filtering goes on with them, and off again when they go.
+    #    port 9 native vlan20 + all tagged. The bridge filters with or without them (networks 10 and 20).
     prof = base_cfg(**vl, **{"switch.port.4.pvid": "10", "switch.vlan.1.port.4.mode": "exclude",
                              "switch.vlan.2.port.4.mode": "untagged", "switch.vlan.3.port.4.mode": "exclude",
                              "switch.vlan.1.port.6.mode": "untagged", "switch.vlan.2.port.6.mode": "exclude",
@@ -145,13 +147,13 @@ def main():
     rc, out, err, cmds = run(prof, "-n", old=vlans)
     assert out == ["bridge vlan del dev ge4 vid 1", "bridge vlan add dev ge4 vid 10 pvid untagged",
                    "bridge vlan del dev ge4 vid 20", "bridge vlan del dev ge6 vid 10", "bridge vlan add dev ge9 vid 1",
-                   "bridge vlan add dev ge9 vid 20 pvid untagged", f"write {net}/br0/bridge/vlan_filtering 1"], out
+                   "bridge vlan add dev ge9 vid 20 pvid untagged"], out
     assert not err, err
     rc, out, err, cmds = run(vlans, "-n", old=prof)
     assert out == ["bridge vlan add dev ge4 vid 1 pvid untagged", "bridge vlan add dev ge4 vid 10",
                    "bridge vlan add dev ge4 vid 20", "bridge vlan add dev ge6 vid 10", "bridge vlan add dev ge9 vid 1 pvid untagged",
-                   "bridge vlan add dev ge9 vid 20", f"write {net}/br0/bridge/vlan_filtering 0"], out
-    rc, out, err, cmds = run(prof, old=vlans)  # through the shims
+                   "bridge vlan add dev ge9 vid 20"], out
+    rc, out, err, cmds = run(prof, old=base)  # through the shims
     assert rc == 0 and "bridge vlan add dev ge4 vid 10 pvid untagged" in cmds and (net / "br0/bridge/vlan_filtering").read_text() == "1\n"
 
     # 7. bad VLAN ids and native VLANs are never passed on; a VLAN that goes away leaves every port
@@ -160,7 +162,8 @@ def main():
     rc, out, err, cmds = run(bad, "-n", old=base)
     assert out == [] and not err and not (t / "PWNED").exists(), (out, err)
     rc, out, err, cmds = run(base, "-n", old=vlans)
-    assert out == [f"bridge vlan del dev ge{p} vid {v}" for p in range(2, 25) for v in (10, 20)], out
+    assert out == [f"bridge vlan del dev ge{p} vid {v}" for p in range(2, 25) for v in (10, 20)] + \
+        [f"write {net}/br0/bridge/vlan_filtering 0"], out
 
     # 8. power-cycle (informd "power-cycle" command): off, wait, on; only a port with PoE on; port numbers only
     def cycle(*a):
@@ -470,6 +473,106 @@ def main():
     assert out == [f"write {br}/multicast_snooping 0"] and not err, (out, err)
     rc, out, err, cmds = run(base_cfg(**{**ig, "switch.vlan.2.igmp_maxresponse": "x"}), "-n", old=base_cfg(**vl10))
     assert out == [] and "bad IGMP snooping setting x" in err, (out, err)
+    # 30. DHCP guard (bit 0x80; dhcp_snoop.status + dhcp_guard.N.server/vlan): on every bridge port, DHCP server replies
+    #     (UDP 67 -> 68) in a guarded VLAN pass only from its listed servers (tc flower in the ASIC field processor). A
+    #     VLAN-unaware bridge has VLAN 1 alone (tagged frames never pass), so its rules match no VLAN.
+    gd = {**vl10, "switch.dhcp_snoop.status": "enabled", "switch.dhcp_guard.1.server": "192.168.1.1", "switch.dhcp_guard.1.vlan": "1",
+          "switch.dhcp_guard.1.status": "enabled", "switch.dhcp_guard.2.server": "192.168.10.1", "switch.dhcp_guard.2.vlan": "10",
+          "switch.dhcp_guard.2.status": "enabled", "switch.dhcp_guard.3.server": "192.168.10.5", "switch.dhcp_guard.3.vlan": "10",
+          "switch.dhcp_guard.3.status": "enabled"}
+    dh = "ip_proto udp src_port 67 dst_port 68 action"
+    fa = lambda p, pref, v, rest: f"tc filter add dev ge{p} ingress protocol 802.1q pref {pref} flower skip_sw vlan_id {v} vlan_ethtype ip {rest}"
+    rules = lambda p: [f"tc qdisc replace dev ge{p} clsact", fa(p, 100, 1, f"src_ip 192.168.1.1 {dh} pass"), fa(p, 101, 1, f"{dh} drop"),
+                       fa(p, 102, 10, f"src_ip 192.168.10.1 {dh} pass"), fa(p, 103, 10, f"src_ip 192.168.10.5 {dh} pass"),
+                       fa(p, 104, 10, f"{dh} drop")]
+    rc, out, err, cmds = run(base_cfg(**gd), "-n", old=base_cfg(**vl10))
+    assert out == sum((rules(p) for p in range(2, 25)), []) and not err, (out, err)
+    rc, out, err, cmds = run(base_cfg(**vl10), "-n", old=base_cfg(**gd))
+    assert out == [f"tc filter del dev ge{p} ingress pref {pref}" for p in range(2, 25) for pref in range(100, 105)] and not err, (out, err)
+    one = {k: v for k, v in gd.items() if not k.startswith("switch.dhcp_guard.3.")}
+    rc, out, err, cmds = run(base_cfg(**one), "-n", old=base_cfg(**gd))
+    assert out[:6] == [f"tc filter del dev ge2 ingress pref {pref}" for pref in range(100, 105)] + ["tc qdisc replace dev ge2 clsact"], out
+    assert out[6:10] == [fa(2, 100, 1, f"src_ip 192.168.1.1 {dh} pass"), fa(2, 101, 1, f"{dh} drop"),
+                         fa(2, 102, 10, f"src_ip 192.168.10.1 {dh} pass"), fa(2, 103, 10, f"{dh} drop")] and len(out) == 23 * 10, out
+    rc, out, err, cmds = run(base_cfg(**{**gd, "switch.dhcp_snoop.status": "disabled"}), "-n", old=base_cfg(**vl10))
+    assert out == [] and not err, (out, err)
+    plain = {k: v for k, v in gd.items() if k not in vl10}  # VLAN 1 alone: the bridge stays VLAN-unaware
+    rc, out, err, cmds = run(base_cfg(**plain), "-n", old=base)
+    assert out[:3] == ["tc qdisc replace dev ge2 clsact", f"tc filter add dev ge2 ingress protocol ip pref 100 flower skip_sw src_ip 192.168.1.1 {dh} pass",
+                       f"tc filter add dev ge2 ingress protocol ip pref 101 flower skip_sw {dh} drop"] and len(out) == 23 * 3 and not err, (out, err)
+    bad = {**gd, "switch.dhcp_guard.2.server": "x;reboot", "switch.dhcp_guard.3.vlan": "0", "switch.dhcp_guard.4.server": "192.168.20.1",
+           "switch.dhcp_guard.4.vlan": "20", "switch.dhcp_guard.4.server_mac": "aa:bb:cc:dd:ee:ff"}
+    rc, out, err, cmds = run(base_cfg(**bad), "-n", old=base_cfg(**vl10))
+    assert "bad DHCP guard server x;reboot" in err and "bad DHCP guard VLAN 0" in err and "not applied: switch.dhcp_guard.N.server_mac" in err, err
+    assert out[:3] == ["tc qdisc replace dev ge2 clsact", fa(2, 100, 1, f"src_ip 192.168.1.1 {dh} pass"), fa(2, 101, 1, f"{dh} drop")] and \
+        out[3:5] == [fa(2, 102, 20, f"src_ip 192.168.20.1 {dh} pass"), fa(2, 103, 20, f"{dh} drop")] and len(out) == 23 * 5, out
+    # 31. Per-VLAN QoS (vlan_caps 0x1; switch.qos.<i>.match.vlan + .mark.queue): on every bridge port, IPv4 frames in the
+    #     VLAN leave through egress queue <queue> (stock: class-map "match vlan" + "assign-queue"): tc flower with skbedit
+    #     queue_mapping, which the driver turns into the field processor's new-COS action. A VLAN-unaware bridge has VLAN 1
+    #     alone: its rule matches no VLAN.
+    qs = {**vl10, "switch.qos.1.id": "1", "switch.qos.1.match.vlan": "1", "switch.qos.1.mark.queue": "2",
+          "switch.qos.2.id": "2", "switch.qos.2.match.vlan": "10", "switch.qos.2.mark.queue": "4"}
+    qa = lambda p, pref, v, q: f"tc filter add dev ge{p} ingress protocol 802.1q pref {pref} flower skip_sw vlan_id {v} vlan_ethtype ip action skbedit queue_mapping {q} skip_sw"
+    rc, out, err, cmds = run(base_cfg(**qs), "-n", old=base_cfg(**vl10))
+    assert out == sum(([f"tc qdisc replace dev ge{p} clsact", qa(p, 200, 1, 2), qa(p, 201, 10, 4)] for p in range(2, 25)), []) and not err, (out, err)
+    rc, out, err, cmds = run(base_cfg(**vl10), "-n", old=base_cfg(**qs))
+    assert out == [f"tc filter del dev ge{p} ingress pref {pref}" for p in range(2, 25) for pref in (200, 201)] and not err, (out, err)
+    rc, out, err, cmds = run(base_cfg(**{**qs, "switch.qos.2.mark.queue": "3"}), "-n", old=base_cfg(**qs))
+    assert out[:5] == ["tc filter del dev ge2 ingress pref 200", "tc filter del dev ge2 ingress pref 201", "tc qdisc replace dev ge2 clsact",
+                       qa(2, 200, 1, 2), qa(2, 201, 10, 3)] and len(out) == 23 * 5 and not err, (out, err)
+    plain = {k: v for k, v in qs.items() if k not in vl10}  # VLAN 1 alone: the bridge stays VLAN-unaware, the VLAN 10 entry is moot
+    rc, out, err, cmds = run(base_cfg(**plain), "-n", old=base)
+    assert out[:2] == ["tc qdisc replace dev ge2 clsact", "tc filter add dev ge2 ingress protocol ip pref 200 flower skip_sw action skbedit queue_mapping 2 skip_sw"] \
+        and len(out) == 23 * 2 and not err, (out, err)
+    bad = {**qs, "switch.qos.1.mark.queue": "9", "switch.qos.2.match.vlan": "x", "switch.qos.3.match.vlan": "10", "switch.qos.3.mark.queue": "1",
+           "switch.port.3.pq.1.level": "50"}
+    rc, out, err, cmds = run(base_cfg(**bad), "-n", old=base_cfg(**vl10))
+    assert "bad QoS queue 9" in err and "bad QoS VLAN x" in err and "not applied: switch.port.N.pq.N.level" in err, err
+    assert out[:2] == ["tc qdisc replace dev ge2 clsact", qa(2, 200, 10, 1)] and len(out) == 23 * 2, out
+    # 32. ACLs (max_global_acls / max_custom_ip_acls / max_custom_mac_acls > 0), in stock ubntbox 7.1.26 order: the custom
+    #     IP entries (seq = index), then network isolation (switch.acl.network.N: seq 4096 + 2N, IPv4 dropped in both
+    #     directions between the two subnets, so a custom permit makes an exception), then the custom MAC entries, as tc
+    #     flower rules on every bridge port (field processor; IP and MAC rules are separate lists in separate key slices).
+    #     deny = drop; permit = a rule without action: it ends its list for the frame, without undoing a drop of the other list.
+    #     Device isolation (switch.acl.device.*) is not applied.
+    ac = {**vl10, "switch.acl.network.1.name": "1_lan_and_iot", "switch.acl.network.1.source": "192.168.1.0/24",
+          "switch.acl.network.1.destination": "192.168.10.0/24",
+          "switch.acl.ip.1.name": "web-1", "switch.acl.ip.1.action": "permit", "switch.acl.ip.1.type": "tcp",
+          "switch.acl.ip.1.src.ip": "192.168.10.0/24", "switch.acl.ip.1.src.port_range": "1-65535", "switch.acl.ip.1.dst.ip": "192.168.1.5/32",
+          "switch.acl.ip.1.dst.port": "443",
+          "switch.acl.ip.2.name": "all-1", "switch.acl.ip.2.action": "deny", "switch.acl.ip.2.type": "ip",
+          "switch.acl.ip.2.src.ip": "any", "switch.acl.ip.2.dst.ip": "192.168.1.5/32",
+          "switch.acl.mac.1.name": "cam-1", "switch.acl.mac.1.action": "deny", "switch.acl.mac.1.vlan": "10",
+          "switch.acl.mac.1.src.mac": "aa:bb:cc:00:00:01", "switch.acl.mac.1.src.mask": "ff:ff:ff:ff:ff:ff",
+          "switch.acl.mac.1.dst.mac": "any", "switch.acl.mac.1.dst.mask": "00:00:00:00:00:00",
+          "switch.acl.mac.2.name": "oui-1", "switch.acl.mac.2.action": "permit", "switch.acl.mac.2.vlan": "any",
+          "switch.acl.mac.2.src.mac": "any", "switch.acl.mac.2.src.mask": "00:00:00:00:00:00",
+          "switch.acl.mac.2.dst.mac": "00:11:22:00:00:00", "switch.acl.mac.2.dst.mask": "ff:ff:ff:00:00:00"}
+    ta = lambda p, pref, rest: f"tc filter add dev ge{p} ingress {rest.split('|')[0]} pref {pref} flower skip_sw {rest.split('|')[1]}".rstrip()
+    arules = lambda p: [f"tc qdisc replace dev ge{p} clsact",
+                        ta(p, 300, "protocol ip|ip_proto tcp src_ip 192.168.10.0/24 dst_ip 192.168.1.5/32 dst_port 443"),
+                        ta(p, 301, "protocol ip|dst_ip 192.168.1.5/32 action drop"),
+                        ta(p, 302, "protocol ip|src_ip 192.168.1.0/24 dst_ip 192.168.10.0/24 action drop"),
+                        ta(p, 303, "protocol ip|src_ip 192.168.10.0/24 dst_ip 192.168.1.0/24 action drop"),
+                        ta(p, 304, "protocol 802.1q|vlan_id 10 src_mac aa:bb:cc:00:00:01/ff:ff:ff:ff:ff:ff action drop"),
+                        ta(p, 305, "protocol all|dst_mac 00:11:22:00:00:00/ff:ff:ff:00:00:00")]
+    rc, out, err, cmds = run(base_cfg(**ac), "-n", old=base_cfg(**vl10))
+    assert out == sum((arules(p) for p in range(2, 25)), []) and not err, (out, err)
+    rc, out, err, cmds = run(base_cfg(**vl10), "-n", old=base_cfg(**ac))
+    assert out == [f"tc filter del dev ge{p} ingress pref {pref}" for p in range(2, 25) for pref in range(300, 306)] and not err, (out, err)
+    plain = {k: v for k, v in ac.items() if k not in vl10}  # VLAN-unaware: the VLAN 10 MAC entry is moot
+    rc, out, err, cmds = run(base_cfg(**plain), "-n", old=base)
+    assert out[:6] == arules(2)[:5] + [ta(2, 304, "protocol all|dst_mac 00:11:22:00:00:00/ff:ff:ff:00:00:00")] and len(out) == 23 * 6 and not err, (out, err)
+    bad = {**ac, "switch.acl.ip.2.dst.ip": "1.2.3.4/33", "switch.acl.ip.3.action": "deny", "switch.acl.ip.3.type": "tcp",
+           "switch.acl.ip.3.src.ip": "any", "switch.acl.ip.3.dst.ip": "any", "switch.acl.ip.3.dst.port_range": "10-20",
+           "switch.acl.mac.1.action": "drop;reboot", "switch.acl.device.1.name": "1_guest", "switch.acl.device.1.vlan": "10",
+           "switch.acl.device.whitelist.1.mac": "aa:bb:cc:dd:ee:ff"}
+    rc, out, err, cmds = run(base_cfg(**bad), "-n", old=base_cfg(**vl10))
+    assert "bad ACL IP address 1.2.3.4/33" in err and "bad ACL port range 10-20" in err and "bad ACL action drop;reboot" in err, err
+    assert "not applied: switch.acl.device.N.name" in err and "not applied: switch.acl.device.whitelist.N.mac" in err, err
+    assert out[:5] == arules(2)[:2] + [ta(2, 301, "protocol ip|src_ip 192.168.1.0/24 dst_ip 192.168.10.0/24 action drop"),
+                         ta(2, 302, "protocol ip|src_ip 192.168.10.0/24 dst_ip 192.168.1.0/24 action drop"),
+                         ta(2, 303, "protocol all|dst_mac 00:11:22:00:00:00/ff:ff:ff:00:00:00")] and len(out) == 23 * 5, out
     print(f"cfg_apply_test: ok ({'busybox:1.37' if BUSYBOX else 'host sh'})")
 
 
