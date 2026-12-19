@@ -185,10 +185,17 @@ def hwmon_checks(text: str, model: Model) -> list:
 
 
 def memtester_check(text: str) -> Check:
+    """memtester's exit status: 0 good, bit 0 could not start, bit 1 address lines, bit 2 other tests; 126/127 from the shell"""
     m = re.search(r"rc=(\d+)", text)
-    ok = bool(m) and m[1] == "0"
-    return Check("memtester", "ddr", "pass" if ok else "fail",
-                 "memtester 64 MiB zonder fouten" if ok else "memtester vond fouten", {"tail": text.strip().splitlines()[-15:]})
+    rc = int(m[1]) if m else None
+    raw = {"tail": text.strip().splitlines()[-15:]}
+    if rc == 0:
+        return Check("memtester", "ddr", "pass", "memtester 64 MiB zonder fouten", raw)
+    if rc in (126, 127) or rc is None:
+        return Check("memtester", "ddr", "skip", "memtester ontbreekt of gaf geen uitslag (geen diagnose-image?)", raw)
+    if rc & 6:
+        return Check("memtester", "ddr", "fail", "memtester vond fouten", raw)
+    return Check("memtester", "ddr", "warn", "memtester kon niet starten (te weinig vrij geheugen?)", raw)
 
 
 def dmesg_checks(text: str) -> list:

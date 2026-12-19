@@ -70,6 +70,8 @@ assert pc["port-xe51"].status == "pass" and pc["port-xe49"].status == "fail" and
 hw = {c.id: c for c in hwmon_checks("lm75b 31000\n" + "bcm59111 45000\n" * 6, MODELS["eb62"])}
 assert hw["poe-chips"].status == "fail" and "6" in hw["poe-chips"].text and hw["poe-temp"].status == "pass"
 assert memtester_check("rc=0\nDone.\n").status == "pass" and memtester_check("rc=2\n  Stuck Address : FAILURE\n").status == "fail"
+# memtester's exit bits: 1 could not start (no memory locked), 2 address lines, 4 other tests; 126/127 from the shell
+assert [memtester_check(f"rc={n}\n").status for n in (127, 126, 1, 4, 6)] == ["skip", "skip", "warn", "fail", "fail"]
 dm = dmesg_checks("[ 4.2] us48_cmic: unit 1: Failed port probe: Operation timed out\n[ 1.0] all fine\n")
 assert len(dm) == 1 and dm[0].part == "unit1" and dm[0].status == "warn"
 assert dmesg_checks("[ 0.0] OF: reserved mem: 0x6e000000..0x6e0fefff (1020 KiB) nomap non-reusable ramoops@6e000000\n"
@@ -249,6 +251,11 @@ try:
     raise AssertionError("oversized image not refused")
 except Stop:
     pass
+try:  # a release image has no memtester and no us48-selftest: level 2 would only paint DDR red
+    check_diag_image(uimg("US-48 2612190100 7.4.0-rc6-norm+"), MODELS["eb62"])
+    raise AssertionError("release image not refused")
+except Stop as e:
+    assert "debug" in str(e), e
 
 r, ev = runner(ScriptSerial(WARM), [IMG24, IMG48])  # full run, levels 0-2
 r.run()

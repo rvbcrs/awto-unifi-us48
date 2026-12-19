@@ -46,6 +46,8 @@ def check_diag_image(image: bytes, model) -> str:
         raise Stop(f"diagnose-image '{name}': build ouder dan {MIN_BUILD}, die zou bij een RAM-start naar de flash schrijven")
     if len(image) > 0xFE0000:
         raise Stop(f"diagnose-image '{name}' is te groot ({len(image)} bytes, hooguit {0xFE0000})")
+    if "-dbg" not in name:  # the release profile has no memtester and no us48-selftest
+        raise Stop(f"'{name}' is geen diagnose-image: bouw het debug-profiel (build/README.md, Diagnose-image)")
     return name
 
 
