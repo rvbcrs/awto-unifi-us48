@@ -269,3 +269,73 @@ r, ev, sh, cid = run3(dict(L3, **{CMD_LED_STATE: "error (error latched)\n", CMD_
 assert (cid["leds-ports"], cid["leds-status"], cid["fan-audible"]) == ("skip", "skip", "skip"), cid
 assert not any(re.search(rf"> ({LEDS}|/sys/class/leds|{FAN})", x) for x in sh), sh
 print("ok level 3")
+
+# ---- server, screen and report (task 6) -----------------------------------------------------------------------------
+import json  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+from diagnose import App  # noqa: E402
+
+
+class FakeRunner(Runner):
+    """a fixed run: one check, one question, then done"""
+    def run(self):
+        self.device.update(model="US-48", mac="02:00:00:00:00:01", sysid="eb62")
+        self.level(0, "run")
+        self.add(Check("console", "start", "pass", "console werkt </script><b>"))
+        self.got = self.ask("leds-ports", "Knipperen alle groene poortleds?", ["ja", "nee", "overslaan"])
+        self.emit({"type": "done"})
+        return self.checks
+
+
+made = []
+app = App(lambda emit, ask: made.append(FakeRunner(None, emit, ask, [])) or made[-1], Path(tempfile.mkdtemp()))
+httpd, hport = app.serve(0)
+base = f"http://127.0.0.1:{hport}"
+
+
+def post(path, body=None, headers=None):
+    req = urllib.request.Request(base + path, json.dumps(body or {}).encode(), {"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def sse(resp, n):
+    got = []
+    while len(got) < n:
+        line = resp.readline()
+        assert line, "stream ended"
+        if line.startswith(b"data: "):
+            got.append(json.loads(line[6:]))
+    return got
+
+
+assert b"window.CONF" in urllib.request.urlopen(base + "/", timeout=5).read()
+assert post("/start")[0] == 202
+s1 = urllib.request.urlopen(base + "/events", timeout=5)
+ev1 = sse(s1, 4)
+assert [e["type"] for e in ev1] == ["start", "level", "check", "ask"], ev1
+assert post("/start")[0] == 409
+assert post("/answer", {"id": "nope", "choice": "ja"})[0] == 400
+assert post("/answer", {"id": "leds-ports", "choice": "misschien"})[0] == 400
+assert post("/reboot")[0] == 409  # not in Linux
+assert post("/start", headers={"Origin": "http://evil.example"})[0] == 403
+s2 = urllib.request.urlopen(base + "/events", timeout=5)  # a tab opened halfway gets the run so far
+assert sse(s2, 4) == ev1
+assert post("/answer", {"id": "leds-ports", "choice": "nee"})[0] == 204
+assert [e["type"] for e in sse(s1, 2)] == ["answered", "done"]
+assert made[0].got == "nee"
+code, body = post("/report")
+paths = json.loads(body)
+assert code == 200 and Path(paths["json"]).name.startswith("diag-US-48-020000000001-"), paths
+rep = json.loads(Path(paths["json"]).read_text())
+assert rep["parts"] and rep["checks"] and rep["tool"]["version"]
+html = Path(paths["html"]).read_text()
+assert "window.REPORT" in html and "</script><b>" not in html
+assert post("/start")[0] == 202  # a finished run can be started again
+s1.close(), s2.close()
+httpd.shutdown()
+print("ok server")

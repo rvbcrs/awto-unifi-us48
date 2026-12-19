@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Switch-diagnose</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #131416; --card: #1d1f24; --line: #262930; --well: #0d0e10; --text: #e8e9eb; --muted: #9da1ab;
+    --pass: #2fbf71; --fail: #f0465a; --warn: #f5a524; --skip: #3a3d45; --run: #4797ff;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1180px; margin: 0 auto; padding: 16px; }
+  button { font: inherit; color: var(--text); background: #2a2d34; border: 0; border-radius: 6px; padding: 6px 14px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #343842; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--run); color: #fff; }
+  button.primary:hover:not(:disabled) { background: #5ea3ff; }
+  .bar { display: flex; align-items: center; gap: 16px; background: var(--card); border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; flex-wrap: wrap; }
+  .id b { font-size: 15px; margin-right: 10px; }
+  .muted { color: var(--muted); }
+  .steps { display: flex; gap: 6px; margin: 0; padding: 0; list-style: none; order: 3; flex-basis: 100%; }
+  .steps li { flex: 1; text-align: center; padding: 5px 10px; border-radius: 6px; background: var(--line); color: var(--muted); font-size: 12px; }
+  .steps li::before { content: attr(data-l) " · "; opacity: .7; }
+  .steps li.run { background: #16305a; color: #8fbaff; }
+  .steps li.done { background: #163d2a; color: #4fd88d; }
+  .steps li.fail { background: #4a1820; color: #ff7183; }
+  .actions { display: flex; gap: 8px; margin-left: auto; }
+  .chip { display: inline-block; padding: 1px 8px; border-radius: 9px; font-size: 11px; background: #2a2d34; color: var(--muted); white-space: nowrap; }
+  .chip.pass { background: #163d2a; color: #4fd88d; } .chip.fail { background: #4a1820; color: #ff7183; }
+  .chip.warn { background: #4a3510; color: #ffc35c; }
+  .banner { border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; }
+  .banner.info { background: #16305a; color: #cfe0ff; } .banner.stop { background: #4a1820; color: #ffd0d6; }
+  .ask { display: flex; align-items: center; gap: 12px; background: #16305a; border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; font-size: 14px; }
+  .ask span:first-child { margin-right: auto; }
+  .card { background: var(--card); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+  .title { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; margin-bottom: 10px; display: flex; gap: 10px; }
+  .panel { display: flex; gap: 18px; align-items: flex-end; overflow-x: auto; padding-bottom: 2px; }
+  .ports { display: grid; grid-auto-flow: column; grid-template-rows: repeat(2, 30px); gap: 4px; }
+  .sfp { display: grid; grid-auto-flow: column; grid-template-rows: 30px; gap: 4px; padding-left: 14px; border-left: 1px solid var(--line); }
+  .p { width: 31px; height: 30px; padding: 0; border-radius: 4px 4px 7px 7px; background: var(--skip); color: rgba(255,255,255,.75);
+       font-size: 10px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 2px; box-shadow: inset 0 -3px 0 rgba(0,0,0,.25); }
+  .p.gap { margin-left: 10px; }
+  .p.sfpc { width: 36px; border-radius: 4px; }
+  .p.pass { background: var(--pass); } .p.fail { background: var(--fail); } .p.warn { background: var(--warn); color: #3a2600; }
+  .p.sel, .row.sel { outline: 2px solid var(--run); outline-offset: 1px; }
+  .legend { display: flex; gap: 14px; margin-top: 10px; color: var(--muted); font-size: 11px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; background: var(--skip); vertical-align: 1px; flex: none; }
+  .dot.pass { background: var(--pass); } .dot.fail { background: var(--fail); } .dot.warn { background: var(--warn); }
+  .split { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; align-items: start; }
+  .split .card { margin-bottom: 12px; }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 4px; border-bottom: 1px solid var(--line); cursor: pointer; border-radius: 4px; }
+  .row:last-child { border-bottom: 0; }
+  .row:hover { background: #23262c; }
+  .check { display: flex; gap: 4px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .check:last-child { border-bottom: 0; }
+  .check .cid { margin-left: auto; color: var(--muted); font: 11px Menlo, monospace; padding-left: 10px; }
+  .log { font: 11px/1.45 Menlo, Consolas, monospace; color: var(--muted); background: var(--well); border-radius: 6px; padding: 8px;
+         margin: 0; height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+  .log.full { height: 420px; margin-top: 8px; }
+  summary { cursor: pointer; color: var(--muted); margin-top: 8px; font-size: 12px; }
+  .empty { color: var(--muted); padding: 4px 0; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="bar">
+    <div class="id"><b id="model">Switch-diagnose</b><span id="meta" class="muted">Druk op Start; zet de switch daarna uit en weer aan als het scherm dat vraagt.</span>
+      <span id="fails" class="chip fail" hidden></span></div>
+    <ol class="steps" id="steps">
+      <li data-l="0">Console</li><li data-l="1">U-Boot</li><li data-l="2">Linux uit RAM</li><li data-l="3">Kijken en luisteren</li>
+    </ol>
+    <div class="actions" id="actions">
+      <button id="start" class="primary">Start</button><button id="save">Rapport opslaan</button><button id="reboot">Herstart</button>
+    </div>
+  </header>
+  <div id="banners"></div>
+  <section id="ask" class="ask" hidden><span id="askq"></span></section>
+  <section class="card">
+    <div class="title">Voorpaneel</div>
+    <div class="panel"><div id="ports" class="ports"></div><div id="sfp" class="sfp"></div></div>
+    <div class="legend"><span><i class="dot pass"></i>goed</span><span><i class="dot warn"></i>twijfel</span>
+      <span><i class="dot fail"></i>fout</span><span><i class="dot"></i>niet getest</span></div>
+  </section>
+  <div class="split">
+    <section class="card"><div class="title">Onderdelen</div><div id="parts"></div></section>
+    <div>
+      <section class="card" id="detail" hidden><div class="title" id="dtitle"></div><div id="drows"></div></section>
+      <section class="card"><div class="title">Log</div><pre id="log" class="log"></pre>
+        <details id="fulld"><summary>Volledige console</summary><pre id="full" class="log full"></pre></details></section>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+const C = window.CONF, R = window.REPORT;
+const WORD = { pass: "goed", warn: "twijfel", fail: "fout", skip: "niet getest" };
+const $ = id => document.getElementById(id);
+let st, busy = false, queued = false;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function worst(list) {
+  for (const s of ["fail", "warn", "pass"]) if (list.includes(s)) return s;
+  return list.length ? "skip" : null;  // null: nothing measured yet
+}
+function reset() {
+  st = { checks: [], device: {}, levels: {}, log: "", ask: null, sel: null };
+  $("banners").replaceChildren();
+  render();
+}
+function banner(kind, text) {
+  $("banners").append(el("div", "banner " + kind, text));
+}
+function later() {
+  if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; render(); }); }
+}
+
+function on(ev) {
+  switch (ev.type) {
+    case "start": reset(); busy = true; break;
+    case "level": st.levels[ev.level] = ev.state; break;
+    case "check": st.checks.push(ev); break;
+    case "device": Object.assign(st.device, ev); break;
+    case "log": st.log += ev.text.endsWith("\n") ? ev.text : ev.text + "\n"; break;
+    case "ask": st.ask = ev; break;
+    case "answered": if (st.ask && st.ask.id === ev.id) st.ask = null; break;
+    case "notice": banner("info", ev.text); break;
+    case "stop": banner("stop", ev.text); break;
+    case "done": busy = false; break;
+  }
+  later();
+}
+
+function cell(p, label, cls, checks) {
+  const s = worst(checks.map(c => c.status));
+  const b = el("button", "p " + cls + " " + (s || ""), label);
+  b.title = p + ": " + (s ? WORD[s] : "nog niet getest");
+  if (st.sel && st.sel.port === p) b.classList.add("sel");
+  b.onclick = () => { st.sel = { port: p, label: "Poort " + label }; render(); };
+  return b;
+}
+
+function render() {
+  const d = st.device, model = C.models[d.model];
+  $("model").textContent = d.model ? d.model + (d.model_chosen ? " (gekozen)" : "") : "Switch-diagnose";
+  if (d.model || d.mac) $("meta").textContent = [d.mac, d.sysid && "sysid " + d.sysid, d.uboot && "U-Boot " + d.uboot.replace("usw-v", "")]
+    .filter(Boolean).join(" · ");
+  const nfail = C.parts.filter(([id]) => st.checks.some(c => c.part === id && c.status === "fail")).length;
+  $("fails").hidden = !nfail;
+  $("fails").textContent = nfail + (nfail === 1 ? " onderdeel fout" : " onderdelen fout");
+  for (const li of $("steps").children) li.className = st.levels[li.dataset.l] || "";
+  $("steps").hidden = !!R;
+
+  // front panel: odd ports on top, even below, a gap every 6 columns; grey 48 until the model is known
+  const ports = model ? model.ports : Array.from({ length: 48 }, (_, i) => "ge" + (i + 1));
+  const sfp = model ? model.sfp : ["xe49", "xe50", "xe51", "xe52"];
+  const byPort = {};
+  for (const c of st.checks) if (c.port) (byPort[c.port] = byPort[c.port] || []).push(c);
+  $("ports").replaceChildren(...ports.map((p, i) => {
+    const col = Math.floor(i / 2);
+    return cell(p, p.replace(/^\D+/, ""), col && col % 6 === 0 ? "gap" : "", byPort[p] || []);
+  }));
+  $("sfp").replaceChildren(...sfp.map(p => cell(p, p.replace(/^\D+/, ""), "sfpc", byPort[p] || [])));
+
+  $("parts").replaceChildren(...C.parts.map(([id, label]) => {
+    const s = worst(st.checks.filter(c => c.part === id).map(c => c.status));
+    const row = el("div", "row" + (st.sel && st.sel.part === id ? " sel" : ""));
+    row.append(el("span", "", label), el("span", "chip " + (s || ""), s ? WORD[s] : (busy ? "wacht" : "—")));
+    row.onclick = () => { st.sel = { part: id, label }; render(); };
+    return row;
+  }));
+
+  const sel = st.sel;
+  $("detail").hidden = !sel;
+  if (sel) {
+    $("dtitle").textContent = sel.label;
+    const list = st.checks.filter(c => sel.port ? c.port === sel.port : c.part === sel.part);
+    $("drows").replaceChildren(...(list.length ? list.map(c => {
+      const r = el("div", "check");
+      r.append(el("i", "dot " + c.status), el("span", "", c.text), el("span", "cid", c.id));
+      r.title = WORD[c.status] + (c.raw && Object.keys(c.raw).length ? "\n" + JSON.stringify(c.raw, null, 1) : "");
+      return r;
+    }) : [el("div", "empty", "Nog geen controles.")]));
+  }
+
+  const lines = st.log.split("\n");
+  const log = $("log"), stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  log.textContent = lines.slice(-200).join("\n");
+  if (stick) log.scrollTop = log.scrollHeight;
+  if ($("fulld").open) $("full").textContent = st.log;
+
+  const ask = $("ask");
+  ask.hidden = !st.ask;
+  if (st.ask && ask.dataset.id !== st.ask.id) {
+    ask.dataset.id = st.ask.id;
+    const q = st.ask;
+    $("askq").textContent = q.question;
+    ask.replaceChildren($("askq"), ...q.choices.map((ch, i) => {
+      const b = el("button", i ? "" : "primary", ch);
+      b.onclick = () => post("/answer", { id: q.id, choice: ch });
+      return b;
+    }));
+  }
+  if (!st.ask) ask.dataset.id = "";
+  $("start").disabled = busy;
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  return { status: r.status, body: r.status === 200 ? await r.json() : null };
+}
+
+$("fulld").addEventListener("toggle", render);
+if (R) {
+  reset();
+  $("actions").hidden = true;
+  st.device = R.device || {};
+  st.checks = R.checks || [];
+  st.log = R.console_log || "";
+  banner("info", "Rapport van " + R.time + (R.tool ? " · tool " + R.tool.version + (R.tool.image ? " · image " + R.tool.image : "") : ""));
+  render();
+} else {
+  reset();
+  $("start").onclick = async () => {
+    const r = await post("/start");
+    if (r.status === 409) banner("info", "Er loopt al een diagnose.");
+  };
+  $("save").onclick = async () => {
+    const r = await post("/report");
+    if (r.status === 200) banner("info", "Rapport opgeslagen: " + r.body.html);
+    else banner("stop", "Nog geen run om op te slaan.");
+  };
+  $("reboot").onclick = async () => {
+    const r = await post("/reboot");
+    if (r.status === 409) banner("info", "Herstarten kan pas als de run klaar is en Linux uit RAM draait (na stap 2).");
+  };
+  const es = new EventSource("/events");
+  es.onopen = reset;  // the server replays the whole run on every (re)connect
+  es.onmessage = e => on(JSON.parse(e.data));
+}
+</script>
+</body>
+</html>
