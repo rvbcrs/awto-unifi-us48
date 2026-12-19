@@ -6,3 +6,6 @@ __pycache__/
 # local Claude Code permissions (machine-specific ssh rules)
 .claude/
 sources/**/*.pdf
+
+# brainstorm mockups and plan ledgers (superpowers skills), local only
+.superpowers/
