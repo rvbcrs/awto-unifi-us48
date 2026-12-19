@@ -235,6 +235,9 @@ r, ev = runner(ScriptSerial(WARM, eeprom=e30), [IMG48], {"model": "US-24-G1"})
 r.run()
 assert any(e == {"type": "level", "level": 2, "state": "skip"} for e in ev) and not any(s.startswith("<LOADY") for s in r.con.s.sent)
 assert any(e["type"] == "ask" and e["id"] == "model" for e in ev)
+cid = {c.id: c.status for c in r.checks}  # spec §5.2: an unknown model stops after level 1, not in the middle of it
+assert {"uboot-version", "installed", "mtest", "ddr-type"} <= set(cid), cid
+assert {"type": "level", "level": 1, "state": "done"} in ev and {"type": "level", "level": 1, "state": "fail"} not in ev
 
 r, ev = runner(ScriptSerial(WARM), [IMG24])  # a US-48 with only a US-24 image
 r.run()

@@ -127,8 +127,13 @@ class Runner:
         try:
             boot = self.level0()
             self.level1(boot)
-            self.level2()
-            self.level3()
+            if self.model is None:  # spec §5.2: an unknown model stops after level 1
+                for n in (2, 3):
+                    self.emit({"type": "level", "level": n, "state": "skip"})
+                self.emit({"type": "stop", "text": self.why_no_model})
+            else:
+                self.level2()
+                self.level3()
         except Stop as e:
             self.stopped(str(e))
         except OSError as e:  # pyserial's SerialException is an OSError: cable pulled, port gone
@@ -220,14 +225,13 @@ class Runner:
         if model is None:
             got = self.ask("model", f"Welk model is dit? (sysid {sysid} hoort bij geen bekend model)",
                            ["US-48-500W", "US-24-250W", "US-24-G1", "weet ik niet"])
-            if got not in MODEL_CHOICES:
-                self.device.update(model_chosen=True)
-                self.emit({"type": "device", **self.device})
-                raise Stop(f"model '{got}': het tool stopt na niveau 1 (geen diagnose-image voor dit model)")
-            model = MODELS[MODEL_CHOICES[got]]
             self.device["model_chosen"] = True
+            if got in MODEL_CHOICES:
+                model = MODELS[MODEL_CHOICES[got]]
+            else:
+                self.why_no_model = f"model '{got}': het tool stopt na niveau 1 (geen diagnose-image voor dit model)"
         self.model = model
-        self.device["model"] = model.name
+        self.device["model"] = model.name if model else None
         if boot is None:
             self.add(Check("boot-checks", "start", "skip", "bootcontroles overgeslagen: switch stond al aan de U-Boot-prompt"))
         else:
