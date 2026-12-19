@@ -76,3 +76,137 @@ def mtest_check(text: str) -> Check:
     return Check("mtest", "ddr", "fail" if bad else "pass",
                  "Geheugenfout in U-Boot-mtest" if bad else "geen fouten in 1 MiB (0x3000000–0x3100000)",
                  {"lines": text.strip().splitlines()[-5:]})
+
+
+# Level 2: fixed shell commands, sent as they are over the console of the RAM-booted image (plan task 3).
+CMD_SELFTEST = "us48-selftest || :"
+CMD_REGS = ('S=/sys/module/us48_cmic/parameters/schan; for a in 0x02031800 0x02044c00 0x02079a00; '
+            'do echo "0 rreg 16 $a 1" > $S; cat $S; done')
+CMD_PORTS = ('for n in /sys/class/net/ge* /sys/class/net/xe*; do [ -e "$n" ] && echo "${n##*/} '
+             '$(cat $n/copper_ready 2>/dev/null || echo -) $(cat $n/block_ready 2>/dev/null || echo -) $(cat $n/operstate)"; done')
+CMD_HWMON = 'for h in /sys/class/hwmon/hwmon*; do echo "$(cat $h/name) $(cat $h/temp1_input 2>/dev/null || echo -)"; done'
+CMD_MEMTESTER = "memtester 64M 1 > /tmp/mt.log 2>&1; echo rc=$?; tail -n 15 /tmp/mt.log"
+CMD_DMESG = "dmesg"
+CMD_SER = "cat /sys/module/us48_cmic/parameters/ser_events"
+
+_SELFTEST_PART = {"cpu": "soc", "clock": "soc", "i2c-tree": "soc", "mem": "ddr", "thermal": "temp", "fan": "fan",
+                  "poe": "poe", "pcie": "unit1", "flash-id": "flash", "mtd": "flash", "module": "unit0",
+                  "sfp-driver": "sfp"}
+
+
+def selftest_checks(text: str) -> list:
+    """us48-selftest lines "PASS|WARN|FAIL name detail" """
+    cs = []
+    for st, name, detail in re.findall(r"^(PASS|WARN|FAIL) (\S+) ?(.*)$", text, re.M):
+        if name == "summary":
+            continue
+        status, port = st.lower(), None
+        part = _SELFTEST_PART.get(name)
+        if part is None:
+            for prefix, p in (("sfp-i2c-", "sfp"), ("unit0-", "unit0"), ("sfp-", "sfp"), ("unit1-", "unit1")):
+                if name.startswith(prefix):
+                    part, port = p, (None if prefix == "sfp-i2c-" else name[len(prefix):])
+                    break
+            else:
+                part = "soc"
+        if name == "clock" and status == "warn" and "stock U-Boot clock" in detail:
+            status, detail = "pass", "~400 MHz (stock U-Boot)"  # the tool always runs under stock U-Boot
+        cs.append(Check(f"selftest-{name}", part, status, detail, {"line": f"{st} {name} {detail}"}, port))
+    return cs
+
+
+def reg_checks(text: str) -> list:
+    """schan replies "ok 0 rreg 16 0x02031800 ack 30e00200 : 0f00001e" (TOP block, unit 0)"""
+    vals, bad = {}, []
+    for line in text.splitlines():
+        m = re.match(r"ok \d+ rreg \d+ (0x[0-9a-f]+) ack \w+ : ([0-9a-f]+)", line.strip())
+        if m:
+            vals[int(m[1], 16)] = int(m[2], 16)
+        elif line.strip():
+            bad.append(line.strip())
+    cs = []
+    if 0x02031800 in vals:
+        v = vals[0x02031800]
+        ok = v & 0x1e == 0x1e
+        raw = {"TOP_MISC_STATUS": f"{v:08x}"}
+        if 0x02079a00 in vals:
+            raw["TOP_MISC_CONTROL_3"] = f"{vals[0x02079a00]:08x}"
+        cs.append(Check("pll-qgphy", "soc", "pass" if ok else "fail",
+                        "GPHY-PLL's vergrendeld" if ok else "GPHY-PLL's niet vergrendeld", raw))
+    if 0x02044c00 in vals:
+        v = vals[0x02044c00]
+        ok = bool(v & 0x80000000)
+        cs.append(Check("pll-xg", "soc", "pass" if ok else "fail", "XG-PLL vergrendeld" if ok else "XG-PLL niet vergrendeld",
+                        {"TOP_XG_PLL1_STATUS": f"{v:08x}"}))
+    if bad:
+        cs.append(Check("regs-read", "soc", "warn", "Registers niet (volledig) leesbaar", {"lines": bad[:10]}))
+    return cs
+
+
+def port_checks(text: str, model: Model) -> list:
+    """lines "<netdev> <copper_ready|-> <block_ready|-> <operstate>" """
+    seen = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) >= 4:
+            seen[f[0]] = f[1:4]
+    cs = []
+    for p in model.ports + model.sfp:
+        if p not in seen:
+            cs.append(Check(f"port-{p}", "ports", "fail", "geen netdev", port=p))
+        else:
+            copper, block, oper = seen[p]
+            raw = {"copper_ready": copper, "block_ready": block, "operstate": oper}
+            if p.startswith("xe"):
+                cs.append(Check(f"port-{p}", "ports", "pass", "poort klaar", raw, p))
+            elif copper == "0" or block == "0":
+                cs.append(Check(f"port-{p}", "ports", "fail", "PHY niet klaar", raw, p))
+            elif copper == "1":
+                cs.append(Check(f"port-{p}", "ports", "pass", "poort klaar", raw, p))
+            else:
+                cs.append(Check(f"port-{p}", "ports", "warn", "status van de PHY onbekend", raw, p))
+        cs.append(Check(f"traffic-{p}", "ports", "skip", "verkeerstest volgt (deel 2)", port=p))
+    return cs
+
+
+def hwmon_checks(text: str, model: Model) -> list:
+    """lines "<hwmon name> <temp1_input in m°C|->" """
+    temps = [t for name, t in (ln.split()[:2] for ln in text.splitlines() if len(ln.split()) >= 2) if name == "bcm59111"]
+    n = len(temps)
+    cs = [Check("poe-chips", "poe", "pass" if n == model.poe_chips else "fail",
+                f"{n} van {model.poe_chips} PoE-chips antwoorden", {"count": n})]
+    if n:
+        bad = [t for t in temps if not t.lstrip("-").isdigit() or not 0 <= int(t) <= 100000]
+        cs.append(Check("poe-temp", "poe", "warn" if bad else "pass",
+                        "temperatuur van een PoE-chip onleesbaar of buiten 0–100 °C" if bad else "temperatuur PoE-chips normaal",
+                        {"temps_mC": temps}))
+    return cs
+
+
+def memtester_check(text: str) -> Check:
+    m = re.search(r"rc=(\d+)", text)
+    ok = bool(m) and m[1] == "0"
+    return Check("memtester", "ddr", "pass" if ok else "fail",
+                 "memtester 64 MiB zonder fouten" if ok else "memtester vond fouten", {"tail": text.strip().splitlines()[-15:]})
+
+
+def dmesg_checks(text: str) -> list:
+    cs = []
+    for line in text.splitlines():
+        if re.search(r"(?i)failed port probe|timed out|timeout|oops|call trace|kernel bug", line):
+            part = "unit1" if re.search(r"(?i)unit 1", line) else "unit0" if "us48_cmic" in line else "soc"
+            cs.append(Check(f"kernel-{len(cs) + 1}", part, "warn", line.strip()))
+            if len(cs) == 20:
+                break
+    return cs
+
+
+def ser_check(text: str) -> Check:
+    if text.strip() == "off":
+        return Check("ser", "unit0", "skip", "SER-detectie staat uit in de driver", {"text": "off"})
+    nums = [int(n) for n in re.findall(r"\d+", text)]
+    if not nums:
+        return Check("ser", "unit0", "skip", "SER-tellers niet leesbaar", {"text": text.strip()})
+    if any(nums):
+        return Check("ser", "unit0", "warn", "pariteits- of ECC-fouten in de switch-tabellen", {"text": text.strip()})
+    return Check("ser", "unit0", "pass", "geen pariteits- of ECC-fouten in de switch-tabellen", {"text": text.strip()})

@@ -51,3 +51,30 @@ assert sf_probe_check("").status == "pass" and sf_probe_check("Failed to initial
 assert mtest_check("Pattern 00000000  Writing...  Reading...\n").status == "pass"
 assert mtest_check("Mem error @ 0x03000010: found 00000000, expected 00000001\n").status == "fail"
 print("ok uboot parsers")
+
+from diag_parse import (CMD_DMESG, CMD_HWMON, CMD_MEMTESTER, CMD_PORTS, CMD_REGS, CMD_SELFTEST, CMD_SER,  # noqa: E402
+                        dmesg_checks, hwmon_checks, memtester_check, port_checks, reg_checks, selftest_checks, ser_check)
+st = {c.id: c for c in selftest_checks("PASS cpu 1 core\nWARN clock ~400 MHz (BogoMIPS 400): stock U-Boot clock, awto-uboot sets 1000\n"
+                                       "FAIL pcie unit 1 endpoint 14e4:8346 not enumerated\nPASS unit0-ge1 copper_ready 1\n"
+                                       "FAIL summary 1 FAIL\n")}
+assert st["selftest-clock"].status == "pass" and st["selftest-pcie"].part == "unit1" and st["selftest-pcie"].status == "fail"
+assert st["selftest-unit0-ge1"].port == "ge1" and "selftest-summary" not in st
+rg = {c.id: c for c in reg_checks("ok 0 rreg 16 0x02031800 ack 30e00200 : 0f00001e\nok 0 rreg 16 0x02044c00 ack 30e00200 : 80000000\n"
+                                  "ok 0 rreg 16 0x02079a00 ack 30e00200 : 00000060\n")}
+assert rg["pll-qgphy"].status == "pass" and rg["pll-xg"].status == "pass"
+assert {c.id: c.status for c in reg_checks("ok 0 rreg 16 0x02031800 ack 30e00200 : 0f000000\n")}["pll-qgphy"] == "fail"  # board 5
+pc = {c.id: c for c in port_checks("ge1 1 1 up\nge2 1 1 down\nge3 0 1 down\nxe51 - - down\n", MODELS["eb62"])}
+assert pc["port-ge1"].status == "pass" and pc["port-ge3"].status == "fail" and pc["port-ge25"].status == "fail"
+assert pc["port-xe51"].status == "pass" and pc["port-xe49"].status == "fail" and pc["traffic-ge1"].status == "skip"
+hw = {c.id: c for c in hwmon_checks("lm75b 31000\n" + "bcm59111 45000\n" * 6, MODELS["eb62"])}
+assert hw["poe-chips"].status == "fail" and "6" in hw["poe-chips"].text and hw["poe-temp"].status == "pass"
+assert memtester_check("rc=0\nDone.\n").status == "pass" and memtester_check("rc=2\n  Stuck Address : FAILURE\n").status == "fail"
+dm = dmesg_checks("[ 4.2] us48_cmic: unit 1: Failed port probe: Operation timed out\n[ 1.0] all fine\n")
+assert len(dm) == 1 and dm[0].part == "unit1" and dm[0].status == "warn"
+assert ser_check("0/0\n").status == "pass" and ser_check("0/3\n").status == "warn" and ser_check("").status == "skip"
+for c in (CMD_SELFTEST, CMD_REGS, CMD_PORTS, CMD_HWMON, CMD_MEMTESTER, CMD_DMESG, CMD_SER):
+    assert forbidden(c) is None, c
+st2 = {c.id: c for c in selftest_checks("PASS sfp-driver 4 sockets bound\nFAIL sfp-xe49 netdev missing\n")}  # 48-1, 2026-12-19
+assert st2["selftest-sfp-driver"].part == "sfp" and st2["selftest-sfp-driver"].port is None and st2["selftest-sfp-xe49"].port == "xe49"
+assert ser_check("off\n").status == "skip" and "uit" in ser_check("off\n").text  # ser_detect=0 on 48-1
+print("ok linux parsers")
