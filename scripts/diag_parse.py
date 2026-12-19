@@ -193,7 +193,7 @@ def memtester_check(text: str) -> Check:
 def dmesg_checks(text: str) -> list:
     cs = []
     for line in text.splitlines():
-        if re.search(r"(?i)failed port probe|timed out|timeout|oops|call trace|kernel bug", line):
+        if re.search(r"(?i)failed port probe|timed out|timeout|\boops\b|call trace|kernel bug", line):
             part = "unit1" if re.search(r"(?i)unit 1", line) else "unit0" if "us48_cmic" in line else "soc"
             cs.append(Check(f"kernel-{len(cs) + 1}", part, "warn", line.strip()))
             if len(cs) == 20:

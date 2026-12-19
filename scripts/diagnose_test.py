@@ -72,6 +72,9 @@ assert hw["poe-chips"].status == "fail" and "6" in hw["poe-chips"].text and hw["
 assert memtester_check("rc=0\nDone.\n").status == "pass" and memtester_check("rc=2\n  Stuck Address : FAILURE\n").status == "fail"
 dm = dmesg_checks("[ 4.2] us48_cmic: unit 1: Failed port probe: Operation timed out\n[ 1.0] all fine\n")
 assert len(dm) == 1 and dm[0].part == "unit1" and dm[0].status == "warn"
+assert dmesg_checks("[ 0.0] OF: reserved mem: 0x6e000000..0x6e0fefff (1020 KiB) nomap non-reusable ramoops@6e000000\n"
+                    "[ 3.4] pstore: Registered ramoops as persistent store backend\n") == []  # 48-1, 2026-12-19
+assert len(dmesg_checks("[ 9.1] Internal error: Oops: 17 [#1] ARM\n")) == 1
 assert ser_check("0/0\n").status == "pass" and ser_check("0/3\n").status == "warn" and ser_check("").status == "skip"
 for c in (CMD_SELFTEST, CMD_REGS, CMD_PORTS, CMD_HWMON, CMD_MEMTESTER, CMD_DMESG, CMD_SER):
     assert forbidden(c) is None, c
@@ -112,10 +115,12 @@ class ScriptSerial:
         self.eeprom, self.linux, self.baudrate, self.timeout, self.reads, self.die_after = eeprom, linux, 115200, 0.2, 0, die_after
         self.slots = slots or {0xE0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64], 0x7E0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64],
                                0xFE0000: uimg("Ubiquiti 7.6.11.17272")[:64]}
-        self.last_read = None
+        self.last_read, self.later = None, []
 
     def read(self, n):
         self.reads += 1
+        while self.later and self.later[0][0] <= time.time():
+            self.out += self.later.pop(0)[1]
         if self.die_after is not None and self.reads > self.die_after:
             raise OSError(6, "Device not configured")
         d = bytes(self.out[:n])
@@ -148,8 +153,12 @@ class ScriptSerial:
             v = self.linux.get(cmd, "")
             if v is None:  # the console hangs on this command
                 return
-            out, rc = v if isinstance(v, tuple) else (v, 0)
-            self.out += f"{line}\r\n__BEGIN__\r\n{out}__END__ {rc}\r\n# ".encode()
+            out, rc, *delay = v if isinstance(v, tuple) else (v, 0)  # (out, rc, seconds before the shell answers)
+            reply = f"{line}\r\n__BEGIN__\r\n{out}__END__ {rc}\r\n# ".encode()
+            if delay:
+                self.later.append((time.time() + delay[0], reply))
+            else:
+                self.out += reply
             return
         if line.strip() == "" and line and not self.at_prompt:
             self.at_prompt = True  # the keys that stop the autoboot
@@ -181,7 +190,7 @@ def runner(ser, images=(), answers=None, reboot=False):
     con.loady = lambda data, baud: ser.sent.append(f"<LOADY {len(data)} {baud}>")
     ev = []
     r = Runner(con, ev.append, lambda i, q, ch: (answers or {}).get(i, "ja"), list(images), reboot)
-    r.silence_s, r.boot_s, r.probe_s, r.mtest_s, r.cmd_timeout = 0.3, 0.6, 0.05, 0.05, 1
+    r.silence_s, r.boot_s, r.probe_s, r.mtest_s, r.cmd_timeout, r.loop_s = 0.3, 0.6, 0.05, 0.05, 1, 3
     return r, ev
 
 
@@ -231,6 +240,11 @@ assert [e["level"] for e in ev if e["type"] == "level" and e["state"] == "done"]
 assert cid["pcie-uboot"] == "pass" and cid["pll-qgphy"] == "pass" and cid["port-ge25"] == "fail" and cid["memtester"] == "pass"
 assert cid["mtest"] == "pass" and "<CTRL-C>" in r.con.s.sent and "<LOADY 164 460800>" in r.con.s.sent
 assert next(e for e in ev if e["type"] == "device")["sysid"] == "eb62" and r.device["uboot"].startswith("usw-v1.1.6.122")
+slow = dict(LINUX, **{c: (LINUX[c], 0, 1.5) for c in (CMD_PORTS, CMD_HWMON)})  # 48-1, 2026-12-19: ~2 s a port, 19 s hwmon, while fw-update reads the slots
+r, ev = runner(ScriptSerial(WARM, linux=slow), [IMG48])
+r.run()
+cid = {c.id: c.status for c in r.checks}
+assert "console-freeze" not in cid and cid["port-ge1"] == "pass" and cid["poe-chips"] == "pass" and cid["memtester"] == "pass", cid
 print("ok runner")
 
 # ---- level 3 (task 5): LEDs and fan, always restored ----------------------------------------------------------------

@@ -46,6 +46,7 @@ class Runner:
         self.image_name = None
         # timings in seconds (tests shorten them); silence: the owner needs time to pull and replug the power
         self.silence_s, self.boot_s, self.probe_s, self.mtest_s, self.cmd_timeout = 60, 180, 2, 20, 30
+        self.loop_s = 180  # per-device loops (ports, hwmon). 48-1, 2026-12-19: ~2 s a port while fw-update reads the slots after boot
         self.shell_s, self.memtester_s, self.fan_wait_s = 300, 900, 10
 
     # ---- plumbing ----
@@ -268,9 +269,9 @@ class Runner:
         self.part = "unit0"
         self.add(ser_check(self.sh(CMD_SER)))
         self.part = "ports"
-        self.add(*port_checks(self.sh(CMD_PORTS), model))
+        self.add(*port_checks(self.sh(CMD_PORTS, self.loop_s), model))
         self.part = "poe"
-        self.add(*hwmon_checks(self.sh(CMD_HWMON), model))
+        self.add(*hwmon_checks(self.sh(CMD_HWMON, self.loop_s), model))
         self.part = "ddr"
         self.add(memtester_check(self.sh(CMD_MEMTESTER, self.memtester_s)))
         self.level(2, "done")
