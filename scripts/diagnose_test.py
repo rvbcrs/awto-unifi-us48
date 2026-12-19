@@ -3,6 +3,7 @@
 output, verdicts, the forbidden-command filter, the runner on a scripted console, the local web server. No switch, no
 serial port.  python3 scripts/diagnose_test.py"""
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -78,3 +79,152 @@ st2 = {c.id: c for c in selftest_checks("PASS sfp-driver 4 sockets bound\nFAIL s
 assert st2["selftest-sfp-driver"].part == "sfp" and st2["selftest-sfp-driver"].port is None and st2["selftest-sfp-xe49"].port == "xe49"
 assert ser_check("off\n").status == "skip" and "uit" in ser_check("off\n").text  # ser_detect=0 on 48-1
 print("ok linux parsers")
+
+# ---- runner (task 4): the real Console on a scripted serial port --------------------------------------------------
+import re  # noqa: E402
+import struct  # noqa: E402
+import tempfile  # noqa: E402
+import zlib  # noqa: E402
+
+from diag_run import Runner, Stop, check_diag_image  # noqa: E402
+from install_from_stock import Refused  # noqa: E402
+from install_serial import Console  # noqa: E402
+
+
+def uimg(name: str, data: bytes = b"\0" * 100) -> bytes:
+    h = bytearray(struct.pack(">7I", 0x27051956, 0, 0, len(data), 0, 0, zlib.crc32(data)) + b"\0" * 4 + name.encode().ljust(32, b"\0"))
+    h[4:8] = struct.pack(">I", zlib.crc32(bytes(h)))
+    return bytes(h) + data
+
+
+EEPROM48 = bytes.fromhex("020000000001020000000002eb620777") + bytes.fromhex("00086207") + b"\xff" * 12
+LINUX = {"cat /etc/fw-build": "2612190100\n", CMD_DMESG: "[ 4.2] us48_cmic: unit 1: Failed port probe: Operation timed out\n",
+         CMD_SELFTEST: "PASS cpu 1 core\nPASS pcie unit 1 5.0 GT/s PCIe x1\nFAIL sfp-xe49 netdev missing\nFAIL summary 1 FAIL\n",
+         CMD_REGS: "ok 0 rreg 16 0x02031800 ack 30e00200 : 0f00001e\nok 0 rreg 16 0x02044c00 ack 30e00200 : 80000000\n",
+         CMD_SER: "off\n", CMD_PORTS: "".join(f"ge{i} 1 1 down\n" for i in range(1, 25)) + "xe51 - - down\nxe52 - - down\n",
+         CMD_HWMON: "lm75b 31000\n" + "bcm59111 45000\n" * 12, CMD_MEMTESTER: "rc=0\nDone.\n"}
+
+
+class ScriptSerial:
+    """serial stand-in: U-Boot and the shell as the real ones answer; every line sent is recorded"""
+    def __init__(self, boot: bytes = b"", at_prompt=False, eeprom=EEPROM48, slots=None, linux=LINUX, die_after=None):
+        self.out, self.buf, self.sent, self.at_prompt = bytearray(boot), b"", [], at_prompt
+        self.eeprom, self.linux, self.baudrate, self.timeout, self.reads, self.die_after = eeprom, linux, 115200, 0.2, 0, die_after
+        self.slots = slots or {0xE0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64], 0x7E0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64],
+                               0xFE0000: uimg("Ubiquiti 7.6.11.17272")[:64]}
+        self.last_read = None
+
+    def read(self, n):
+        self.reads += 1
+        if self.die_after is not None and self.reads > self.die_after:
+            raise OSError(6, "Device not configured")
+        d = bytes(self.out[:n])
+        del self.out[:n]
+        if not d:
+            time.sleep(0.002)
+        return d
+
+    def send_break(self, t):
+        self.sent.append("<BREAK>")
+
+    def md(self, data):
+        return "".join(f"{0x2000000 + i:08x}: " + " ".join(f"{b:02x}" for b in data[i:i + 16]) + "    ....\r\n"
+                       for i in range(0, len(data), 16))
+
+    def write(self, b):
+        if b == b"\x03":
+            self.sent.append("<CTRL-C>")
+            self.out += b"\r\nu-boot> "
+            return
+        self.buf += b
+        while (m := re.search(rb"[\r\n]", self.buf)):
+            line, self.buf = self.buf[:m.start()].decode(), self.buf[m.end():]
+            self.sent.append(line)
+            self.answer(line)
+
+    def answer(self, line):
+        if line.startswith('echo "__B""EGIN__"; '):
+            cmd = line[len('echo "__B""EGIN__"; '):].rsplit('; echo "__E""ND__ $?"', 1)[0]
+            self.out += f"{line}\r\n__BEGIN__\r\n{self.linux.get(cmd, '')}__END__ 0\r\n# ".encode()
+            return
+        if line.strip() == "" and line and not self.at_prompt:
+            self.at_prompt = True  # the keys that stop the autoboot
+        if not self.at_prompt:
+            return
+        out = ""
+        if line.startswith("sf read"):
+            self.last_read = int(line.split()[3], 16)
+        elif line.startswith("md.b"):
+            n = int(line.split()[2], 16)
+            out = self.md(self.eeprom[:n] if self.last_read == 0x1FF0000 else self.slots.get(self.last_read, b"\xff" * 64)[:n])
+        elif line == "version":
+            out = "\r\nU-Boot usw-v1.1.6.122-gd2310f3e (Jun 03 2026 - 00:30:39)\r\n"
+        elif line == "printenv":
+            out = "bootcmd=sf probe; run bttry; run bta; run ubntappinit ubntboot\r\nforce_bootsel=1\r\n"
+        elif line.startswith("mtest"):
+            self.out += f"{line}\r\nPattern 00000000  Writing...  Reading...\r\n".encode()
+            return
+        elif line.startswith("bootm"):
+            self.at_prompt = False
+            self.out += b"## Booting kernel ...\r\nStarting kernel ...\r\nPlease press Enter to activate this console. \r\n"
+            return
+        self.out += f"{line}\r\n{out}u-boot> ".encode()
+
+
+def runner(ser, images=(), answers=None, reboot=False):
+    con = Console.__new__(Console)
+    con.s, con.log = ser, tempfile.NamedTemporaryFile(prefix="diag-test-")
+    con.loady = lambda data, baud: ser.sent.append(f"<LOADY {len(data)} {baud}>")
+    ev = []
+    r = Runner(con, ev.append, lambda i, q, ch: (answers or {}).get(i, "ja"), list(images), reboot)
+    r.silence_s, r.boot_s, r.probe_s, r.mtest_s, r.cmd_timeout = 0.3, 0.6, 0.05, 0.05, 1
+    return r, ev
+
+
+WARM = (T / "uboot-1.1.6.122-warm.txt").read_bytes().replace(b"\n", b"\r\n")
+IMG48, IMG24 = uimg("US-48 2612190100 7.4.0-rc6-dbg"), uimg("US-24 2612190100 7.4.0-rc6-dbg")
+
+r, ev = runner(ScriptSerial())  # silence: a board that stops before U-Boot
+r.run()
+assert {c.id: c.status for c in r.checks}["console-silent"] == "fail" and any(e["type"] == "stop" for e in ev)
+assert [s for s in r.con.s.sent if s] == [], r.con.s.sent  # nothing but the probe Enter
+
+r, ev = runner(ScriptSerial(at_prompt=True), [IMG48])  # already at the U-Boot prompt
+r.run()
+cid = {c.id: c.status for c in r.checks}
+assert cid["console"] == "skip" and "sf probe" in r.con.s.sent and cid["eeprom-sysid"] == "pass"
+
+e30 = EEPROM48[:12] + bytes.fromhex("eb30") + EEPROM48[14:]
+r, ev = runner(ScriptSerial(WARM, eeprom=e30), [IMG48], {"model": "US-24-G1"})
+r.run()
+assert any(e == {"type": "level", "level": 2, "state": "skip"} for e in ev) and not any(s.startswith("<LOADY") for s in r.con.s.sent)
+assert any(e["type"] == "ask" and e["id"] == "model" for e in ev)
+
+r, ev = runner(ScriptSerial(WARM), [IMG24])  # a US-48 with only a US-24 image
+r.run()
+assert not any(s.startswith("<LOADY") for s in r.con.s.sent) and any(e["type"] == "stop" for e in ev)
+
+inslot = {0xE0000: IMG48[:64], 0x7E0000: uimg("US-48 2612181913 x")[:64], 0xFE0000: uimg("Ubiquiti 7.6.11.17272")[:64]}
+r, ev = runner(ScriptSerial(WARM, slots=inslot), [IMG48])  # the image's build is in slot A
+r.run()
+assert not any(s.startswith("<LOADY") for s in r.con.s.sent) and "slot A" in next(e["text"] for e in ev if e["type"] == "stop")
+
+r, ev = runner(ScriptSerial(WARM, die_after=3), [IMG48])  # USB cable pulled
+r.run()
+assert "verbinding met de console verloren" in next(e["text"] for e in ev if e["type"] == "stop")
+
+try:
+    check_diag_image(IMG48 + b"\0" * 0xFE0000, MODELS["eb62"])
+    raise AssertionError("oversized image not refused")
+except Stop:
+    pass
+
+r, ev = runner(ScriptSerial(WARM), [IMG24, IMG48])  # full run, levels 0-2
+r.run()
+cid = {c.id: c.status for c in r.checks}
+assert all(forbidden(s) is None for s in r.con.s.sent), [s for s in r.con.s.sent if forbidden(s)]
+assert [e["level"] for e in ev if e["type"] == "level" and e["state"] == "done"][:3] == [0, 1, 2], ev
+assert cid["pcie-uboot"] == "pass" and cid["pll-qgphy"] == "pass" and cid["port-ge25"] == "fail" and cid["memtester"] == "pass"
+assert cid["mtest"] == "pass" and "<CTRL-C>" in r.con.s.sent and "<LOADY 164 460800>" in r.con.s.sent
+assert next(e for e in ev if e["type"] == "device")["sysid"] == "eb62" and r.device["uboot"].startswith("usw-v1.1.6.122")
+print("ok runner")
