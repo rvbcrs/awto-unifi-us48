@@ -62,6 +62,7 @@ class Runner:
         self.image_name = None
         # timings in seconds (tests shorten them); silence: the owner needs time to pull and replug the power
         self.silence_s, self.boot_s, self.probe_s, self.mtest_s, self.cmd_timeout = 60, 180, 2, 20, 30
+        self.gap_s = 2  # output after this much quiet is a (new) start, e.g. the power cycle
         self.loop_s = 180  # per-device loops (ports, hwmon). 48-1, 2026-12-19: ~2 s a port while fw-update reads the slots after boot
         self.shell_s, self.memtester_s, self.fan_wait_s = 300, 1800, 10  # memtester: 48-1 under load reached Bit Flip after 1000 s
 
@@ -155,27 +156,39 @@ class Runner:
             s.write(b"\rreboot\r")
         else:
             self.emit({"type": "notice", "text": "Zet de switch uit en weer aan: stekker eruit, stekker erin."})
-        buf, fresh, start = probe, False, time.time()
+        # A console that answered the probe belongs to a running switch: silence or chatter afterwards says the power
+        # cycle has not come yet, not that the board stops before U-Boot. The boot clock starts at the first output
+        # after a quiet gap (the power cycle), not at the notice: the owner may take a while.
+        alive = bool(probe.strip())
+        buf, cur, start, last, t0 = probe, probe, time.time(), None, time.time()
         if probe:
             self.emit({"type": "log", "text": probe.decode(errors="replace")})
         while AUTOBOOT not in buf:
-            d = self.con.read()
+            d, now = self.con.read(), time.time()
             if d:
-                buf, fresh = buf + d, True
+                if last is None or now - last > self.gap_s:
+                    cur, t0 = b"", now
+                buf, cur, last = buf + d, cur + d, now
                 self.emit({"type": "log", "text": d.decode(errors="replace")})
-                continue
-            el = time.time() - start
-            if not fresh and el > self.silence_s:  # nothing new since the power cycle was asked for
-                self.add(Check("console-silent", "start", "fail",
-                               "Geen console-uitvoer: de switch stopt vóór U-Boot (voeding, SoC of flash)"))
-                raise Stop("geen console-uitvoer na de stroomcyclus")
-            if buf and el > self.boot_s:
-                last = buf.decode(errors="replace").strip().splitlines()[-5:]
-                if b"U-Boot usw" not in buf:
+            tail = cur.decode(errors="replace").strip().splitlines()[-5:]
+            if b"U-Boot usw" in cur:
+                if now - t0 > self.boot_s:
+                    self.add(Check("uboot-freeze", "start", "fail", f"U-Boot stopt na: {tail[-1] if tail else '?'}", {"last": tail}))
+                    raise Stop("U-Boot kwam niet tot de autoboot")
+            elif last is not None and now - last <= self.gap_s:
+                if now - t0 > self.boot_s:  # a stream that never shows a U-Boot banner
                     self.add(Check("console-garbage", "start", "fail", "Console-uitvoer zonder U-Boot-banner (baudrate of kabel?)",
-                                   {"last": last}))
-                else:
-                    self.add(Check("uboot-freeze", "start", "fail", f"U-Boot stopt na: {last[-1] if last else '?'}", {"last": last}))
+                                   {"last": tail}))
+                    raise Stop("U-Boot kwam niet tot de autoboot")
+            elif now - start > self.silence_s:
+                if alive:
+                    raise Stop("geen stroomcyclus gezien: zet de switch uit en weer aan en start opnieuw")
+                if last is None:
+                    self.add(Check("console-silent", "start", "fail",
+                                   "Geen console-uitvoer: de switch stopt vóór U-Boot (voeding, SoC of flash)"))
+                    raise Stop("geen console-uitvoer na de stroomcyclus")
+                self.add(Check("console-garbage", "start", "fail", "Console-uitvoer zonder U-Boot-banner (baudrate of kabel?)",
+                               {"last": tail}))
                 raise Stop("U-Boot kwam niet tot de autoboot")
         try:
             self.con.stop_autoboot()

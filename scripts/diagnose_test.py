@@ -197,6 +197,7 @@ def runner(ser, images=(), answers=None, reboot=False):
     ev = []
     r = Runner(con, ev.append, lambda i, q, ch: (answers or {}).get(i, "ja"), list(images), reboot)
     r.silence_s, r.boot_s, r.probe_s, r.mtest_s, r.cmd_timeout, r.loop_s = 0.3, 0.6, 0.05, 0.05, 1, 3
+    r.gap_s = 0.1
     return r, ev
 
 
@@ -207,6 +208,17 @@ r, ev = runner(ScriptSerial())  # silence: a board that stops before U-Boot
 r.run()
 assert {c.id: c.status for c in r.checks}["console-silent"] == "fail" and any(e["type"] == "stop" for e in ev)
 assert [s for s in r.con.s.sent if s] == [], r.con.s.sent  # nothing but the probe Enter
+
+r, ev = runner(ScriptSerial(b"\r\nUS48 login: "))  # a running switch answers the probe, the owner never cycles the power
+r.run()
+assert "console-silent" not in {c.id for c in r.checks} and "stroomcyclus" in next(e["text"] for e in ev if e["type"] == "stop")
+
+ser = ScriptSerial(b"\r\nUS48 login: ")  # stock chatter after the notice, the power cycle comes later than boot_s after it
+ser.later = [(time.time() + 0.15, b"br0: port 1(eth0) entered forwarding state\r\n"), (time.time() + 0.9, WARM)]
+r, ev = runner(ser, [IMG48])
+r.silence_s = 1.5
+r.run()
+assert {c.id: c.status for c in r.checks}["console"] == "pass", [c.id for c in r.checks]
 
 r, ev = runner(ScriptSerial(at_prompt=True), [IMG48])  # already at the U-Boot prompt
 r.run()
