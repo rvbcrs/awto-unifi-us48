@@ -81,6 +81,11 @@ for c in (CMD_SELFTEST, CMD_REGS, CMD_PORTS, CMD_HWMON, CMD_MEMTESTER, CMD_DMESG
 st2 = {c.id: c for c in selftest_checks("PASS sfp-driver 4 sockets bound\nFAIL sfp-xe49 netdev missing\n")}  # 48-1, 2026-12-19
 assert st2["selftest-sfp-driver"].part == "sfp" and st2["selftest-sfp-driver"].port is None and st2["selftest-sfp-xe49"].port == "xe49"
 assert ser_check("off\n").status == "skip" and "uit" in ser_check("off\n").text  # ser_detect=0 on 48-1
+assert ser_check("off\nkernel bad_magic=ab1814d0\n").status == "skip"  # console noise (48-1, 2026-12-19) is no SER count
+assert ser_check("0/0\nus48-health up=121.93 boot=8 rst=0x00000002(soft)\n").status == "pass"
+from diag_parse import fan_level, led_state  # noqa: E402
+assert led_state("us48-health up=13.25 rst=0x00000002(soft)\nhw\n") == "hw" and led_state("x (y)\n") == ""
+assert fan_level("kernel bad_magic=ab1814d0\n0\n") == "0" and fan_level("") == ""
 print("ok linux parsers")
 
 # ---- runner (task 4): the real Console on a scripted serial port --------------------------------------------------
@@ -103,19 +108,20 @@ def uimg(name: str, data: bytes = b"\0" * 100) -> bytes:
 EEPROM48 = bytes.fromhex("020000000001020000000002eb620777") + bytes.fromhex("00086207") + b"\xff" * 12
 LINUX = {"cat /etc/fw-build": "2612190100\n", CMD_DMESG: "[ 4.2] us48_cmic: unit 1: Failed port probe: Operation timed out\n",
          CMD_SELFTEST: "PASS cpu 1 core\nPASS pcie unit 1 5.0 GT/s PCIe x1\nFAIL sfp-xe49 netdev missing\nFAIL summary 1 FAIL\n",
-         CMD_REGS: "ok 0 rreg 16 0x02031800 ack 30e00200 : 0f00001e\nok 0 rreg 16 0x02044c00 ack 30e00200 : 80000000\n",
+         CMD_REGS: "ok 0 rreg 16 0x02031800 ack 30e00200 : 0f00001e\nok 0 rreg 16 0x02044c00 ack 30e00200 : 80000000\n"
+                   "ok 0 rreg 16 0x02079a00 ack 30e00200 : 00000060\n",
          CMD_SER: "off\n", CMD_PORTS: "".join(f"ge{i} 1 1 down\n" for i in range(1, 25)) + "xe51 - - down\nxe52 - - down\n",
          CMD_HWMON: "lm75b 31000\n" + "bcm59111 45000\n" * 12, CMD_MEMTESTER: "rc=0\nDone.\n"}
 
 
 class ScriptSerial:
     """serial stand-in: U-Boot and the shell as the real ones answer; every line sent is recorded"""
-    def __init__(self, boot: bytes = b"", at_prompt=False, eeprom=EEPROM48, slots=None, linux=LINUX, die_after=None):
+    def __init__(self, boot: bytes = b"", at_prompt=False, eeprom=EEPROM48, slots=None, linux=LINUX, die_after=None, noise=""):
         self.out, self.buf, self.sent, self.at_prompt = bytearray(boot), b"", [], at_prompt
         self.eeprom, self.linux, self.baudrate, self.timeout, self.reads, self.die_after = eeprom, linux, 115200, 0.2, 0, die_after
         self.slots = slots or {0xE0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64], 0x7E0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64],
                                0xFE0000: uimg("Ubiquiti 7.6.11.17272")[:64]}
-        self.last_read, self.later = None, []
+        self.last_read, self.later, self.noise = None, [], noise  # noise: lines another process writes to /dev/console
 
     def read(self, n):
         self.reads += 1
@@ -154,7 +160,7 @@ class ScriptSerial:
             if v is None:  # the console hangs on this command
                 return
             out, rc, *delay = v if isinstance(v, tuple) else (v, 0)  # (out, rc, seconds before the shell answers)
-            reply = f"{line}\r\n__BEGIN__\r\n{out}__END__ {rc}\r\n# ".encode()
+            reply = f"{line}\r\n__BEGIN__\r\n{self.noise}{out}{self.noise}__END__ {rc}\r\n# ".encode()
             if delay:
                 self.later.append((time.time() + delay[0], reply))
             else:
@@ -288,6 +294,16 @@ assert cid["command-failed"] == "fail" and "console-freeze" not in cid and any(C
 r, ev, sh, cid = run3(dict(L3, **{CMD_LED_STATE: "error (error latched)\n", CMD_LOGO_STATE: "", CMD_FAN_GET: ""}))
 assert (cid["leds-ports"], cid["leds-status"], cid["fan-audible"]) == ("skip", "skip", "skip"), cid
 assert not any(re.search(rf"> ({LEDS}|/sys/class/leds|{FAN})", x) for x in sh), sh
+# us48-health writes to /dev/console in the background (48-1, 2026-12-19): its lines land inside command output
+NOISE = ("kernel bad_magic=ab1814d0\n"
+         "us48-health up=121.93 boot=8 cause=reboot rst=0x00000002(soft) cru=0x00000000 prev=clean rec=ram\n")
+r, ev = runner(ScriptSerial(WARM, linux=L3, noise=NOISE), [IMG48])
+r.fan_wait_s = 0.01
+r.run()
+cid = {c.id: c.status for c in r.checks}
+assert not any(e["type"] == "stop" for e in ev), [e for e in ev if e["type"] == "stop"]
+assert cid["ser"] == "skip" and "regs-read" not in cid and cid["leds-ports"] == "pass" and cid["fan-audible"] == "pass", cid
+assert r.netdevs[:1] == ["ge1"] and cid["memtester"] == "pass"
 print("ok level 3")
 
 # ---- server, screen and report (task 6) -----------------------------------------------------------------------------

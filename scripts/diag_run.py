@@ -5,7 +5,7 @@ import time
 
 from diag_checks import MODELS, Check, forbidden
 from diag_parse import (CMD_DMESG, CMD_FAN_GET, CMD_HWMON, CMD_LED_BLINK, CMD_LED_CLEAR, CMD_LED_STATE, CMD_LOGO_STATE,
-                        CMD_MEMTESTER, CMD_PORTS, CMD_REGS, CMD_SELFTEST, CMD_SER, FAN, dmesg_checks, eeprom_checks,
+                        CMD_MEMTESTER, CMD_PORTS, CMD_REGS, CMD_SELFTEST, CMD_SER, FAN, dmesg_checks, fan_level, led_state, eeprom_checks,
                         hwmon_checks, logo_restore, memtester_check, mtest_check, port_checks, reg_checks, selftest_checks,
                         ser_check, sf_probe_check, uboot_boot_checks)
 from install_from_stock import SLOT_B, Refused, uimage
@@ -276,7 +276,7 @@ class Runner:
             self.add(Check("linux-boot", "start", "fail", f"het diagnose-image start niet (geen shell binnen {self.shell_s} s)"))
             raise Stop("het diagnose-image start niet")
         self.in_linux = True
-        if self.sh("cat /etc/fw-build").strip() != build:
+        if build not in self.sh("cat /etc/fw-build").split():
             raise Stop("de switch draait niet het diagnose-image uit RAM")
         self.part = "soc"
         self.add(*dmesg_checks(self.sh(CMD_DMESG)))
@@ -300,7 +300,7 @@ class Runner:
         undo = []
         try:
             self.part = "leds"
-            state = self.sh(CMD_LED_STATE).strip()
+            state = led_state(self.sh(CMD_LED_STATE))
             if not state or "(" in state:  # no LED driver, a manual pattern or a latched error: leave the panel alone
                 self.add(Check("leds-ports", "leds", "skip", f"poortleds niet getest (ledstatus: {state or 'geen ledsturing'})"))
             else:
@@ -318,7 +318,7 @@ class Runner:
                 self.sh("echo timer > /sys/class/leds/blue:status/trigger")
                 self.answer("leds-status", "leds", "Knippert de blauwe statusled voorop?")
             self.part = "fan"
-            level = self.sh(CMD_FAN_GET).strip()
+            level = fan_level(self.sh(CMD_FAN_GET))
             if not level.isdigit():
                 self.add(Check("fan-audible", "fan", "skip", "geen fansturing in dit image"))
             else:

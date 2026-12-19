@@ -81,13 +81,13 @@ def mtest_check(text: str) -> Check:
 # Level 2: fixed shell commands, sent as they are over the console of the RAM-booted image (plan task 3).
 CMD_SELFTEST = "us48-selftest || :"
 CMD_REGS = ('S=/sys/module/us48_cmic/parameters/schan; for a in 0x02031800 0x02044c00 0x02079a00; '
-            'do echo "0 rreg 16 $a 1" > $S; cat $S; done')
+            'do echo "0 rreg 16 $a 1" > $S; cat $S; done; :')  # ": " ends 0: a missing node is a finding, not a failed command
 CMD_PORTS = ('for n in /sys/class/net/ge* /sys/class/net/xe*; do [ -e "$n" ] && echo "${n##*/} '
-             '$(cat $n/copper_ready 2>/dev/null || echo -) $(cat $n/block_ready 2>/dev/null || echo -) $(cat $n/operstate)"; done')
+             '$(cat $n/copper_ready 2>/dev/null || echo -) $(cat $n/block_ready 2>/dev/null || echo -) $(cat $n/operstate)"; done; :')
 CMD_HWMON = 'for h in /sys/class/hwmon/hwmon*; do echo "$(cat $h/name) $(cat $h/temp1_input 2>/dev/null || echo -)"; done'
 CMD_MEMTESTER = "memtester 64M 1 > /tmp/mt.log 2>&1; echo rc=$?; tail -n 15 /tmp/mt.log"
 CMD_DMESG = "dmesg"
-CMD_SER = "cat /sys/module/us48_cmic/parameters/ser_events"
+CMD_SER = "cat /sys/module/us48_cmic/parameters/ser_events; :"
 
 _SELFTEST_PART = {"cpu": "soc", "clock": "soc", "i2c-tree": "soc", "mem": "ddr", "thermal": "temp", "fan": "fan",
                   "poe": "poe", "pcie": "unit1", "flash-id": "flash", "mtd": "flash", "module": "unit0",
@@ -138,8 +138,9 @@ def reg_checks(text: str) -> list:
         ok = bool(v & 0x80000000)
         cs.append(Check("pll-xg", "soc", "pass" if ok else "fail", "XG-PLL vergrendeld" if ok else "XG-PLL niet vergrendeld",
                         {"TOP_XG_PLL1_STATUS": f"{v:08x}"}))
-    if bad:
-        cs.append(Check("regs-read", "soc", "warn", "Registers niet (volledig) leesbaar", {"lines": bad[:10]}))
+    missing = [f"{a:#010x}" for a in (0x02031800, 0x02044c00, 0x02079a00) if a not in vals]
+    if missing:  # other lines alone are no finding: us48-health writes to /dev/console (48-1, 2026-12-19)
+        cs.append(Check("regs-read", "soc", "warn", "Registers niet (volledig) leesbaar", {"missing": missing, "lines": bad[:10]}))
     return cs
 
 
@@ -202,9 +203,10 @@ def dmesg_checks(text: str) -> list:
 
 
 def ser_check(text: str) -> Check:
-    if text.strip() == "off":
+    lines = [ln.strip() for ln in text.splitlines()]  # only the driver's own lines: console noise carries digits too
+    if "off" in lines:
         return Check("ser", "unit0", "skip", "SER-detectie staat uit in de driver", {"text": "off"})
-    nums = [int(n) for n in re.findall(r"\d+", text)]
+    nums = [int(n) for ln in lines if re.fullmatch(r"\d+(?:/\d+)*", ln) for n in ln.split("/")]
     if not nums:
         return Check("ser", "unit0", "skip", "SER-tellers niet leesbaar", {"text": text.strip()})
     if any(nums):
@@ -213,6 +215,16 @@ def ser_check(text: str) -> Check:
 
 
 # ---- level 3: LEDs and fan (the runner writes these, and puts back what it found) ----
+def led_state(text: str) -> str:
+    """the us48-leds state line ("hw", "booting (manual)", ...), "" without one; other lines are console noise"""
+    return next((ln.strip() for ln in text.splitlines()
+                 if re.match(r"(hw|booting|error|panic|fallback|custom)\b", ln.strip())), "")
+
+
+def fan_level(text: str) -> str:
+    """the fan level 0-3, "" without one"""
+    return next((ln.strip() for ln in text.splitlines() if re.fullmatch(r"[0-3]", ln.strip())), "")
+
 LEDS = "/sys/devices/platform/us48-leds"  # docs/leds.md: pattern booting = every port green slow blink, clear = back to auto
 FAN = "/sys/module/us48_fan/parameters/level"
 CMD_LED_STATE = f"cat {LEDS}/state 2>/dev/null || :"
