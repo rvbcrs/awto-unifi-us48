@@ -1,5 +1,6 @@
 """Diagnose tool: the runner. Drives the console through the four levels of UnifiFW docs/DIAGNOSE_TOOL.md 5.2 and emits
 events for the web UI. Never writes flash: every U-Boot and shell command passes forbidden() first."""
+import re
 import time
 
 from diag_checks import MODELS, Check, forbidden
@@ -17,6 +18,20 @@ MODEL_CHOICES = {"US-48-500W": "eb62", "US-24-250W": "eb31"}
 
 class Stop(Exception):
     """the run ends early; the message is the sentence for the screen"""
+
+
+def led_question(model, netdevs: list) -> str:
+    """the port LED question names only ports with a netdev: a unit that is down cannot blink its LEDs"""
+    if not netdevs or set(model.ports + model.sfp) <= set(netdevs):
+        return "Knipperen alle groene poortleds?"
+    nums, runs = sorted(int(re.sub(r"\D", "", n)) for n in netdevs), []
+    for n in nums:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    parts = [f"{a}–{b}" if a != b else f"{a}" for a, b in runs]
+    return f"Knipperen de groene leds van poort {' en '.join([', '.join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)}?"
 
 
 def check_diag_image(image: bytes, model) -> str:
@@ -42,6 +57,7 @@ class Runner:
     def __init__(self, con, emit, ask, images: list, reboot: bool = False):
         self.con, self.emit, self._ask, self.images, self.reboot = con, emit, ask, images, reboot
         self.checks, self.model, self.level_now, self.part, self.in_linux, self.slots = [], None, 0, "start", False, {}
+        self.netdevs = []  # ports with a netdev, from level 2
         self.device = {"model": None, "sysid": None, "mac": None, "uboot": None, "model_chosen": False}
         self.image_name = None
         # timings in seconds (tests shorten them); silence: the owner needs time to pull and replug the power
@@ -269,7 +285,9 @@ class Runner:
         self.part = "unit0"
         self.add(ser_check(self.sh(CMD_SER)))
         self.part = "ports"
-        self.add(*port_checks(self.sh(CMD_PORTS, self.loop_s), model))
+        out = self.sh(CMD_PORTS, self.loop_s)
+        self.netdevs = re.findall(r"^((?:ge|xe)\d+) ", out, re.M)  # console noise ("kernel bad_magic=...") is not a port
+        self.add(*port_checks(out, model))
         self.part = "poe"
         self.add(*hwmon_checks(self.sh(CMD_HWMON, self.loop_s), model))
         self.part = "ddr"
@@ -288,7 +306,7 @@ class Runner:
             else:
                 undo.append(CMD_LED_CLEAR)
                 self.sh(CMD_LED_BLINK)
-                self.answer("leds-ports", "leds", "Knipperen alle groene poortleds?")
+                self.answer("leds-ports", "leds", led_question(self.model, self.netdevs))
             logo = logo_restore(self.sh(CMD_LOGO_STATE))
             if "blue:status" not in logo:
                 self.add(Check("leds-status", "leds", "skip", "geen blauwe statusled gevonden"))

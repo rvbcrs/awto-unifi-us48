@@ -271,6 +271,12 @@ assert first(CMD_LED_CLEAR) > first(CMD_LED_BLINK)
 for c in (f"echo 0 > {BB}/brightness", f"echo 1 > {WB}/brightness", f"echo 0 > {FAN}"):
     assert first(c) > first(f"echo 3 > {FAN}"), c
 assert [e["level"] for e in ev if e["type"] == "level" and e["state"] == "done"] == [0, 1, 2, 3]
+# the question names only the ports that have a netdev (48-1, 2026-12-19: unit 1 down, 25-50 cannot blink)
+ask = lambda ev, i: next(e["question"] for e in ev if e["type"] == "ask" and e["id"] == i)  # noqa: E731
+assert ask(ev, "leds-ports") == "Knipperen de groene leds van poort 1–24 en 51–52?", ask(ev, "leds-ports")
+every = "".join(f"ge{i} 1 1 down\n" for i in range(1, 49)) + "".join(f"xe{i} - - down\n" for i in range(49, 53))
+r, ev, sh, cid = run3(dict(L3, **{CMD_PORTS: every}))
+assert ask(ev, "leds-ports") == "Knipperen alle groene poortleds?", ask(ev, "leds-ports")
 # the console hangs on the LED step: the pattern is still released, untouched parts are not "restored"
 r, ev, sh, cid = run3(dict(L3, **{CMD_LED_BLINK: None}))
 assert cid["console-freeze"] == "fail" and any(e["type"] == "stop" for e in ev)
