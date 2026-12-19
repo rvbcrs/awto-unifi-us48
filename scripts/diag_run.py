@@ -247,6 +247,11 @@ class Runner:
         self.guard(cmd)
         self.con.s.write(cmd.encode() + b"\n")
         out = self.read_for(self.mtest_s, b"\0never")
+        if b"U-Boot usw" in out or b"to run Shmoo" in out:  # restarted: a key now could start a shmoo run, which writes flash
+            tail = out.decode(errors="replace").strip().splitlines()[-5:]
+            self.add(Check("mtest-reset", "ddr", "fail", "De switch herstartte tijdens de geheugentest (geheugen of voeding)",
+                           {"last": tail}))
+            raise Stop("de switch herstartte tijdens mtest")
         self.con.s.write(b"\x03")
         try:
             out += self.con.expect([PROMPT], 10, "prompt after mtest")

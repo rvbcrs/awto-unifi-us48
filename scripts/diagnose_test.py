@@ -118,12 +118,12 @@ LINUX = {"cat /etc/fw-build": "2612190100\n", CMD_DMESG: "[ 4.2] us48_cmic: unit
 
 class ScriptSerial:
     """serial stand-in: U-Boot and the shell as the real ones answer; every line sent is recorded"""
-    def __init__(self, boot: bytes = b"", at_prompt=False, eeprom=EEPROM48, slots=None, linux=LINUX, die_after=None, noise=""):
+    def __init__(self, boot: bytes = b"", at_prompt=False, eeprom=EEPROM48, slots=None, linux=LINUX, die_after=None, noise="", mtest=None):
         self.out, self.buf, self.sent, self.at_prompt = bytearray(boot), b"", [], at_prompt
         self.eeprom, self.linux, self.baudrate, self.timeout, self.reads, self.die_after = eeprom, linux, 115200, 0.2, 0, die_after
         self.slots = slots or {0xE0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64], 0x7E0000: uimg("US-48 2612181913 7.4.0-rc6-norm")[:64],
                                0xFE0000: uimg("Ubiquiti 7.6.11.17272")[:64]}
-        self.last_read, self.later, self.noise = None, [], noise  # noise: lines another process writes to /dev/console
+        self.last_read, self.later, self.noise, self.mtest = None, [], noise, mtest  # noise: lines another process writes to /dev/console
 
     def read(self, n):
         self.reads += 1
@@ -183,7 +183,7 @@ class ScriptSerial:
         elif line == "printenv":
             out = "bootcmd=sf probe; run bttry; run bta; run ubntappinit ubntboot\r\nforce_bootsel=1\r\n"
         elif line.startswith("mtest"):
-            self.out += f"{line}\r\nPattern 00000000  Writing...  Reading...\r\n".encode()
+            self.out += f"{line}\r\n".encode() + (self.mtest or b"Pattern 00000000  Writing...  Reading...\r\n")
             return
         elif line.startswith("bootm"):
             self.at_prompt = False
@@ -241,6 +241,12 @@ inslot = {0xE0000: IMG48[:64], 0x7E0000: uimg("US-48 2612181913 x")[:64], 0xFE00
 r, ev = runner(ScriptSerial(WARM, slots=inslot), [IMG48])  # the image's build is in slot A
 r.run()
 assert not any(s.startswith("<LOADY") for s in r.con.s.sent) and "slot A" in next(e["text"] for e in ev if e["type"] == "stop")
+
+# the board restarts during mtest: a key now could land in "Press Ctrl-C to run Shmoo", which writes the shmoo partition
+reset = b"Pattern 00000000  Writing...\r\n\r\nU-Boot usw-v1.1.6.122-gd2310f3e (Jun 03 2026 - 00:30:39)\r\nPress Ctrl-C to run Shmoo ..... "
+r, ev = runner(ScriptSerial(WARM, mtest=reset), [IMG48])
+r.run()
+assert "<CTRL-C>" not in r.con.s.sent and {c.id: c.status for c in r.checks}["mtest-reset"] == "fail"
 
 r, ev = runner(ScriptSerial(WARM, die_after=3), [IMG48])  # USB cable pulled
 r.run()
