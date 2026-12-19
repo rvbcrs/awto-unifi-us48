@@ -1,0 +1,34 @@
+U-Boot usw-v1.1.6.122-gd2310f3e (Jun 03 2026 - 00:30:39)
+
+DEV ID= 0000db56
+SKU ID = 0x8344
+DDR type: DDR3
+MEMC 0 DDR speed = 667MHz
+Validate Shmoo parameters stored in flash ..... OK
+Press Ctrl-C to run Shmoo ..... skipped
+Restoring Shmoo parameters from flash ..... done
+Running simple memory test ..... OK
+DDR Tune Completed
+DRAM:  256 MiB
+WARNING: Caches not enabled
+
+ soc_pcie_hw_init : port->reg_base = 0x18012000 , its value = 0x1
+PCIe port 0 in RC mode
+
+ pos is 172
+==>PCIE: LINKSTA reg 0xbe val 0x9012
+
+**************
+ port 0 is active!!
+**************
+membase 0x8000000 memlimit 0x10000000
+Done PCI initialization
+In:    serial
+Out:   serial
+Err:   serial
+Unlocking L2 Cache ...Done
+arm_clk=400MHz, axi_clk=200MHz, apb_clk=50MHz, arm_periph_clk=200MHz
+Disabling outer cache
+Net:   Board Net Initialization Failed
+No ethernet found.
+Hit any key to stop autoboot:  3  2  1  0

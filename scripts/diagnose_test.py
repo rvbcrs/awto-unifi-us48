@@ -29,3 +29,25 @@ for ok in ("version", "printenv", "sf probe", "sf read 0x2000000 0x1ff0000 0x20"
 r = build_report({"model": "US-24", "sysid": "eb31"}, cs, "log", {"version": "1"})
 assert [p["id"] for p in r["parts"]][:2] == ["start", "ddr"] and r["ports"]["ge3"] == "pass" and r["ports"]["xe26"] == "skip"
 print("ok checks")
+
+from diag_parse import eeprom_checks, mtest_check, sf_probe_check, uboot_boot_checks  # noqa: E402
+T = Path(__file__).resolve().parent / "testdata/diag"
+warm = {c.id: c for c in uboot_boot_checks((T / "uboot-1.1.6.122-warm.txt").read_text(), MODELS["eb62"])}
+assert warm["uboot-version"].status == "pass" and warm["shmoo"].status == "pass" and warm["dram-size"].status == "pass"
+assert warm["pcie-uboot"].status == "pass" and warm["arm-clk"].status == "pass" and warm["ddr-type"].status == "pass"
+assert warm["uboot-memtest"].status == "pass" and warm["dev-sku"].status == "pass"
+cold = {c.id: c for c in uboot_boot_checks((T / "uboot-1.1.4.115-cold.txt").read_text(), MODELS["eb62"])}
+assert cold["pcie-uboot"].status == "fail" and cold["uboot-version"].status == "pass"
+assert "pcie-uboot" not in {c.id for c in uboot_boot_checks((T / "uboot-1.1.4.115-cold.txt").read_text(), MODELS["eb31"])}
+assert {c.id: c.status for c in uboot_boot_checks("U-Boot usw-v1.1.9.1\nDRAM:  128 MiB\n", None)}["dram-size"] == "fail"
+e = bytes.fromhex("020000000001020000000002eb620777") + bytes.fromhex("00086207")
+sysid, mac, ecs = eeprom_checks(e)
+assert sysid == "eb62" and mac == "02:00:00:00:00:01" and all(c.status == "pass" for c in ecs)
+sysid, _, ecs = eeprom_checks(bytes.fromhex("020000000001020000000002eb300777") + b"\0" * 4)
+assert sysid == "eb30" and {c.id: c.status for c in ecs}["eeprom-sysid"] == "warn"
+assert {c.id: c.status for c in eeprom_checks(b"\xff" * 20)[2]} == {"eeprom-vendor": "fail", "eeprom-mac": "fail",
+                                                                     "eeprom-sysid": "warn"}
+assert sf_probe_check("").status == "pass" and sf_probe_check("Failed to initialize SPI flash at 0:0\n").status == "fail"
+assert mtest_check("Pattern 00000000  Writing...  Reading...\n").status == "pass"
+assert mtest_check("Mem error @ 0x03000010: found 00000000, expected 00000001\n").status == "fail"
+print("ok uboot parsers")

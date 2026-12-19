@@ -57,6 +57,8 @@ try:
     raise AssertionError("status 1 not refused")
 except Refused:
     pass
+con.s = Fake(b"   \r\nu-boot> ", b"")
+con.stop_autoboot()  # spaces and Enter after "Hit any key to stop autoboot", then the prompt (second half of catch)
 print("ok parsers")
 
 

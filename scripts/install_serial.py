@@ -76,6 +76,10 @@ class Console:
 
     def catch(self, timeout: float = 600) -> None:
         self.expect([b"Hit any key to stop autoboot"], timeout, "U-Boot autoboot message")
+        self.stop_autoboot()
+
+    def stop_autoboot(self) -> None:
+        """after "Hit any key to stop autoboot": keys, then the prompt (only these keys: Ctrl-C at boot retrains shmoo)"""
         for _ in range(5):
             self.s.write(b" ")
             time.sleep(0.05)
