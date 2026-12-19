@@ -42,7 +42,8 @@ check() {	# check FILE|DEV -> name on stdout; reason on stderr and status 1 when
 	[ $((64 + sz)) -le $MAX ] || { echo "image of $((64 + sz)) bytes does not fit the $MAX byte slot" >&2; return 1; }
 	h=$({ head -c 4 "$f"; printf '\0\0\0\0'; dd if="$f" bs=8 skip=1 count=7 2>/dev/null; } | crc)
 	[ "$h" = "$(word "$f" 4)" ] || { echo "header CRC mismatch" >&2; return 1; }
-	d=$(dd if="$f" bs=64 skip=1 2>/dev/null | head -c $sz | crc)
+	# 64 KiB reads: dd bs=64 made 59k reads of a slot and kept the CPU busy for minutes after each boot (48-1, 2026-12-19)
+	d=$(dd if="$f" bs=65536 count=$(((64 + sz + 65535) / 65536)) 2>/dev/null | tail -c +65 | head -c $sz | crc)
 	[ "$d" = "$(word "$f" 24)" ] || { echo "data CRC mismatch" >&2; return 1; }
 	name=$(dd if="$f" bs=32 skip=1 count=1 2>/dev/null | tr -d '\0')
 	b=$(board)

@@ -47,7 +47,7 @@ class Runner:
         # timings in seconds (tests shorten them); silence: the owner needs time to pull and replug the power
         self.silence_s, self.boot_s, self.probe_s, self.mtest_s, self.cmd_timeout = 60, 180, 2, 20, 30
         self.loop_s = 180  # per-device loops (ports, hwmon). 48-1, 2026-12-19: ~2 s a port while fw-update reads the slots after boot
-        self.shell_s, self.memtester_s, self.fan_wait_s = 300, 900, 10
+        self.shell_s, self.memtester_s, self.fan_wait_s = 300, 1800, 10  # memtester: 48-1 under load reached Bit Flip after 1000 s
 
     # ---- plumbing ----
     def add(self, *cs: Check) -> None:

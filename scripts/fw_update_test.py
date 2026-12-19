@@ -80,6 +80,17 @@ def _(t):
         assert r.returncode == 1 and why in r.stderr, (f, r)
 
 
+@case("check: the data CRC is not read 64 bytes at a time (48-1, 2026-12-19: minutes of CPU on every boot)")
+def _(t):
+    setup(t, OLD, OLD, OLD)
+    (t / "bin/dd").write_text('#!/bin/sh\necho "$*" >> "$R/dd.log"\nexec /bin/dd "$@"\n')
+    (t / "bin/dd").chmod(0o755)
+    r = run(t, ["check", f"{t}/dev/mtd3"])
+    assert r.returncode == 0 and r.stdout.strip() == "US-48 2612150800 7.4.0-rc6-norm", r
+    calls = (t / "dd.log").read_text().splitlines()
+    assert calls and all("count=" in c for c in calls), calls
+
+
 @case("install: new image -> slot B, trial flag, pending, reboot")
 def _(t):
     setup(t, OLD, OLD, OLD)
