@@ -210,3 +210,23 @@ def ser_check(text: str) -> Check:
     if any(nums):
         return Check("ser", "unit0", "warn", "pariteits- of ECC-fouten in de switch-tabellen", {"text": text.strip()})
     return Check("ser", "unit0", "pass", "geen pariteits- of ECC-fouten in de switch-tabellen", {"text": text.strip()})
+
+
+# ---- level 3: LEDs and fan (the runner writes these, and puts back what it found) ----
+LEDS = "/sys/devices/platform/us48-leds"  # docs/leds.md: pattern booting = every port green slow blink, clear = back to auto
+FAN = "/sys/module/us48_fan/parameters/level"
+CMD_LED_STATE = f"cat {LEDS}/state 2>/dev/null || :"
+CMD_LED_BLINK = f"echo booting > {LEDS}/pattern"
+CMD_LED_CLEAR = f"echo 1 > {LEDS}/clear"
+CMD_LOGO_STATE = ("for l in white:status blue:status; do d=/sys/class/leds/$l; [ -d $d ] && "
+                  r"echo $l $(sed 's/.*\[\(.*\)\].*/\1/' $d/trigger) $(cat $d/brightness); done; :")
+CMD_FAN_GET = f"cat {FAN} 2>/dev/null || :"
+
+
+def logo_restore(text: str) -> dict:
+    """`<led> <trigger> <brightness>` lines -> per logo LED the commands that put it back; garbage lines are dropped"""
+    out = {}
+    for m in re.finditer(r"^(white:status|blue:status) ([a-z][\w-]*) (\d+)$", text, re.M):
+        d = f"/sys/class/leds/{m[1]}"
+        out[m[1]] = [f"echo {m[2]} > {d}/trigger"] + ([f"echo {m[3]} > {d}/brightness"] if m[2] == "none" else [])
+    return out

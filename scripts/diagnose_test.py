@@ -145,7 +145,11 @@ class ScriptSerial:
     def answer(self, line):
         if line.startswith('echo "__B""EGIN__"; '):
             cmd = line[len('echo "__B""EGIN__"; '):].rsplit('; echo "__E""ND__ $?"', 1)[0]
-            self.out += f"{line}\r\n__BEGIN__\r\n{self.linux.get(cmd, '')}__END__ 0\r\n# ".encode()
+            v = self.linux.get(cmd, "")
+            if v is None:  # the console hangs on this command
+                return
+            out, rc = v if isinstance(v, tuple) else (v, 0)
+            self.out += f"{line}\r\n__BEGIN__\r\n{out}__END__ {rc}\r\n# ".encode()
             return
         if line.strip() == "" and line and not self.at_prompt:
             self.at_prompt = True  # the keys that stop the autoboot
@@ -228,3 +232,40 @@ assert cid["pcie-uboot"] == "pass" and cid["pll-qgphy"] == "pass" and cid["port-
 assert cid["mtest"] == "pass" and "<CTRL-C>" in r.con.s.sent and "<LOADY 164 460800>" in r.con.s.sent
 assert next(e for e in ev if e["type"] == "device")["sysid"] == "eb62" and r.device["uboot"].startswith("usw-v1.1.6.122")
 print("ok runner")
+
+# ---- level 3 (task 5): LEDs and fan, always restored ----------------------------------------------------------------
+from diag_parse import CMD_FAN_GET, CMD_LED_BLINK, CMD_LED_CLEAR, CMD_LED_STATE, CMD_LOGO_STATE, FAN, LEDS, logo_restore  # noqa: E402
+WB, BB = "/sys/class/leds/white:status", "/sys/class/leds/blue:status"
+assert logo_restore("white:status none 1\nblue:status none 0\n") == {
+    "white:status": [f"echo none > {WB}/trigger", f"echo 1 > {WB}/brightness"],
+    "blue:status": [f"echo none > {BB}/trigger", f"echo 0 > {BB}/brightness"]}
+assert logo_restore("white:status timer 1\nblue:status ../x 0\njunk\n") == {"white:status": [f"echo timer > {WB}/trigger"]}
+L3 = dict(LINUX, **{CMD_LED_STATE: "hw\n", CMD_LOGO_STATE: "white:status none 1\nblue:status none 0\n", CMD_FAN_GET: "0\n"})
+
+
+def run3(linux, answers=None):
+    r, ev = runner(ScriptSerial(WARM, linux=linux), [IMG48], answers)
+    r.fan_wait_s = 0.01
+    r.run()
+    return r, ev, [x for x in r.con.s.sent if "__B" in x], {c.id: c.status for c in r.checks}
+
+
+r, ev, sh, cid = run3(L3, {"leds-ports": "nee", "leds-status": "overslaan", "fan-audible": "ja"})
+assert cid["leds-ports"] == "fail" and cid["leds-status"] == "skip" and cid["fan-audible"] == "pass", cid
+first = lambda c: next(i for i, x in enumerate(sh) if c in x)  # noqa: E731
+assert first(CMD_LED_CLEAR) > first(CMD_LED_BLINK)
+for c in (f"echo 0 > {BB}/brightness", f"echo 1 > {WB}/brightness", f"echo 0 > {FAN}"):
+    assert first(c) > first(f"echo 3 > {FAN}"), c
+assert [e["level"] for e in ev if e["type"] == "level" and e["state"] == "done"] == [0, 1, 2, 3]
+# the console hangs on the LED step: the pattern is still released, untouched parts are not "restored"
+r, ev, sh, cid = run3(dict(L3, **{CMD_LED_BLINK: None}))
+assert cid["console-freeze"] == "fail" and any(e["type"] == "stop" for e in ev)
+assert first(CMD_LED_CLEAR) > first(CMD_LED_BLINK) and not any(FAN in x and "echo" in x for x in sh)
+# a write the switch refuses is a failed command, not a frozen console
+r, ev, sh, cid = run3(dict(L3, **{CMD_LED_BLINK: ("sh: write error: Invalid argument\n", 1)}))
+assert cid["command-failed"] == "fail" and "console-freeze" not in cid and any(CMD_LED_CLEAR in x for x in sh)
+# error latched, no logo LEDs, no fan driver: three skips, nothing written
+r, ev, sh, cid = run3(dict(L3, **{CMD_LED_STATE: "error (error latched)\n", CMD_LOGO_STATE: "", CMD_FAN_GET: ""}))
+assert (cid["leds-ports"], cid["leds-status"], cid["fan-audible"]) == ("skip", "skip", "skip"), cid
+assert not any(re.search(rf"> ({LEDS}|/sys/class/leds|{FAN})", x) for x in sh), sh
+print("ok level 3")

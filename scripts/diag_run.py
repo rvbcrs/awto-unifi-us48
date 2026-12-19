@@ -3,8 +3,9 @@ events for the web UI. Never writes flash: every U-Boot and shell command passes
 import time
 
 from diag_checks import MODELS, Check, forbidden
-from diag_parse import (CMD_DMESG, CMD_HWMON, CMD_MEMTESTER, CMD_PORTS, CMD_REGS, CMD_SELFTEST, CMD_SER, dmesg_checks,
-                        eeprom_checks, hwmon_checks, memtester_check, mtest_check, port_checks, reg_checks, selftest_checks,
+from diag_parse import (CMD_DMESG, CMD_FAN_GET, CMD_HWMON, CMD_LED_BLINK, CMD_LED_CLEAR, CMD_LED_STATE, CMD_LOGO_STATE,
+                        CMD_MEMTESTER, CMD_PORTS, CMD_REGS, CMD_SELFTEST, CMD_SER, FAN, dmesg_checks, eeprom_checks,
+                        hwmon_checks, logo_restore, memtester_check, mtest_check, port_checks, reg_checks, selftest_checks,
                         ser_check, sf_probe_check, uboot_boot_checks)
 from install_from_stock import SLOT_B, Refused, uimage
 from install_serial import LOAD, MIN_BUILD, PROMPT, SCRATCH, in_slot
@@ -45,7 +46,7 @@ class Runner:
         self.image_name = None
         # timings in seconds (tests shorten them); silence: the owner needs time to pull and replug the power
         self.silence_s, self.boot_s, self.probe_s, self.mtest_s, self.cmd_timeout = 60, 180, 2, 20, 30
-        self.shell_s, self.memtester_s = 300, 900
+        self.shell_s, self.memtester_s, self.fan_wait_s = 300, 900, 10
 
     # ---- plumbing ----
     def add(self, *cs: Check) -> None:
@@ -66,7 +67,10 @@ class Runner:
         if rule:
             raise Stop(f"commando geweigerd ({rule}): {cmd}")
 
-    def freeze(self, what: str) -> None:
+    def freeze(self, what: str, e: Exception = None) -> None:
+        if e and "failed on the switch" in str(e):  # Console.sh: the command ran and returned non-zero
+            self.add(Check("command-failed", self.part, "fail", f"Commando mislukt op de switch: {what}", {"error": str(e)}))
+            raise Stop(f"commando mislukt op de switch: {what}")
         self.add(Check("console-freeze", self.part, "fail", f"De console reageert niet meer bij: {what}"))
         raise Stop(f"de console reageert niet meer bij: {what}")
 
@@ -83,8 +87,8 @@ class Runner:
         self.guard(cmd)
         try:
             out = self.con.sh(cmd, timeout or self.cmd_timeout)
-        except Refused:
-            self.freeze(cmd.split(";")[0][:60])
+        except Refused as e:
+            self.freeze(cmd.split(";")[0][:60], e)
         self.emit({"type": "log", "text": f"# {cmd[:80]}\n" + "\n".join(out.splitlines()[-20:])})
         return out
 
@@ -100,8 +104,7 @@ class Runner:
             boot = self.level0()
             self.level1(boot)
             self.level2()
-            if hasattr(self, "level3"):
-                self.level3()
+            self.level3()
         except Stop as e:
             self.stopped(str(e))
         except OSError as e:  # pyserial's SerialException is an OSError: cable pulled, port gone
@@ -271,3 +274,58 @@ class Runner:
         self.part = "ddr"
         self.add(memtester_check(self.sh(CMD_MEMTESTER, self.memtester_s)))
         self.level(2, "done")
+
+    def level3(self) -> None:
+        """look and listen: every change is undone in `finally`, in reverse order, also after Stop or a lost console"""
+        self.level(3, "run")
+        undo = []
+        try:
+            self.part = "leds"
+            state = self.sh(CMD_LED_STATE).strip()
+            if not state or "(" in state:  # no LED driver, a manual pattern or a latched error: leave the panel alone
+                self.add(Check("leds-ports", "leds", "skip", f"poortleds niet getest (ledstatus: {state or 'geen ledsturing'})"))
+            else:
+                undo.append(CMD_LED_CLEAR)
+                self.sh(CMD_LED_BLINK)
+                self.answer("leds-ports", "leds", "Knipperen alle groene poortleds?")
+            logo = logo_restore(self.sh(CMD_LOGO_STATE))
+            if "blue:status" not in logo:
+                self.add(Check("leds-status", "leds", "skip", "geen blauwe statusled gevonden"))
+            else:
+                if "white:status" in logo:  # white off, or the blue blink drowns in it
+                    undo.append("; ".join(logo["white:status"]))
+                    self.sh("echo none > /sys/class/leds/white:status/trigger; echo 0 > /sys/class/leds/white:status/brightness")
+                undo.append("; ".join(logo["blue:status"]))
+                self.sh("echo timer > /sys/class/leds/blue:status/trigger")
+                self.answer("leds-status", "leds", "Knippert de blauwe statusled voorop?")
+            self.part = "fan"
+            level = self.sh(CMD_FAN_GET).strip()
+            if not level.isdigit():
+                self.add(Check("fan-audible", "fan", "skip", "geen fansturing in dit image"))
+            else:
+                undo.append(f"echo {level} > {FAN}")
+                self.sh(f"echo 3 > {FAN}")
+                time.sleep(self.fan_wait_s)
+                self.answer("fan-audible", "fan", "Draait de fan nu hoorbaar harder?")
+        finally:
+            self.undo(undo)
+        self.level(3, "done")
+
+    def answer(self, qid: str, part: str, question: str) -> None:
+        got = self.ask(qid, question, ["ja", "nee", "overslaan"])
+        status = {"ja": "pass", "nee": "fail"}.get(got, "skip")
+        self.add(Check(qid, part, status, f"{question} {got}"))
+
+    def undo(self, cmds: list) -> None:
+        failed = []
+        for cmd in reversed(cmds):
+            try:
+                self.guard(cmd)
+                self.con.sh(cmd, self.cmd_timeout)
+            except OSError:  # console gone: the rest cannot be sent either
+                failed += [cmd]
+                break
+            except (Refused, Stop) as e:
+                failed += [f"{cmd} ({e})"]
+        if failed:
+            self.add(Check("restore", "leds", "warn", "Terugzetten mislukt; een herstart zet alles terug", {"failed": failed}))
