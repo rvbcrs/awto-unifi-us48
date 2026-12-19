@@ -263,6 +263,18 @@ static int us48_phy_cable_status(struct phy_device *ph, bool *finished)
 	return phy_ecd ? bcm_phy_cable_test_get_status(ph, finished) : -EOPNOTSUPP;
 }
 
+/*
+ * Loopback test mode (us48_cmic_lpbk.c): BMCR loopback at forced 1000 full. Without an earlier link phydev->duplex is
+ * unknown and genphy_loopback would force half duplex (BMCR 0x4040, then 0x1040 after the restore instead of 0x1140;
+ * 48-1, 2026-12-19). Both PHY types report link in loopback, so genphy_loopback's BMSR wait holds. phydev->lock is held.
+ */
+static int us48_phy_set_loopback(struct phy_device *ph, bool enable, int speed)
+{
+	if (enable)
+		ph->duplex = DUPLEX_FULL;
+	return genphy_loopback(ph, enable, speed);
+}
+
 /* PHY_POLL_CABLE_TEST: the cable test completes by polling also when linkscan=2 leaves phylib without a poll. */
 #define US48_PHY_COMMON \
 	.flags			= PHY_POLL_CABLE_TEST, \
@@ -278,7 +290,8 @@ static int us48_phy_cable_status(struct phy_device *ph, bool *finished)
 	.get_tunable		= us48_phy_get_tunable, \
 	.set_tunable		= us48_phy_set_tunable, \
 	.cable_test_start	= us48_phy_cable_start, \
-	.cable_test_get_status	= us48_phy_cable_status
+	.cable_test_get_status	= us48_phy_cable_status, \
+	.set_loopback		= us48_phy_set_loopback
 
 static struct phy_driver us48_phy_drivers[] = {
 	{

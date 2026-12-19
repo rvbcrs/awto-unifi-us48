@@ -1696,6 +1696,7 @@ static int us48_stop(struct net_device *nd)
 	struct us48_port *p = netdev_priv(nd);
 	struct us48_cmic *u = p->u;
 
+	us48_lpbk_set(p, false);	/* a running loopback test ends first: PHY/PCS loop off, SP_TREE back */
 	if (p->pl)
 		phylink_stop(p->pl);
 	netif_stop_queue(nd);
@@ -1759,6 +1760,7 @@ static struct attribute *us48_copper_attrs[] = {
 	&dev_attr_copper_ready.attr,
 	&dev_attr_block_ready.attr,
 	&dev_attr_link_speed.attr,
+	&dev_attr_loopback_test.attr,
 	NULL
 };
 static const struct attribute_group us48_copper_group = { .attrs = us48_copper_attrs };

@@ -168,6 +168,7 @@ struct us48_port {
 	u8 stp;				/* BR_STATE_* of the port in br */
 	bool learning;			/* BR_LEARNING: PORT_TAB CML 8 while in br */
 	bool locked;			/* BR_PORT_LOCKED (802.1X): PORT_TAB CML 3 while in br, unknown SA to the CPU only */
+	bool lpbk;			/* loopback test mode on (us48_cmic_lpbk.c, sysfs loopback_test); rtnl */
 	bool isolated;			/* BR_ISOLATED while in br: EGR_MASK (us48_cmic_sw.c isolation_sync); rtnl */
 	unsigned long mir_cookie[2];	/* tc matchall mirror with this port as source, [0] ingress [1] egress; 0 = none */
 	u16 rx_vid;			/* VLAN tag stripped on RX: vid, br->vid while bridged, none (0xffff) VLAN-aware */
@@ -437,6 +438,9 @@ void us48_pwr_xe_stop(struct us48_cmic *u);
 int us48_pwr_xe_up(struct us48_cmic *u);
 void us48_xe_port_enable(struct us48_port *p);
 void us48_xe_mac_link(struct us48_port *p, bool up);
+/* Loopback test mode per port (us48_cmic_lpbk.c): rtnl held; sysfs loopback_test in the copper and xe groups. */
+int us48_lpbk_set(struct us48_port *p, bool on);
+extern struct device_attribute dev_attr_loopback_test;
 /* SFP cage presence from the sfp node's mod-def0 GPIO (read only): 1 present, 0 empty, < 0 unknown. */
 int us48_xe_cage_present(struct us48_port *p);
 /* Port LEDs (us48_cmic_led.c, docs/leds.md): module init/exit, per unit after register_netdev / before unregister. */
@@ -464,6 +468,7 @@ int us48_sw_parent_id(struct net_device *nd, struct netdev_phys_item_id *ppid);
 int us48_sw_fdb_dump(struct sk_buff *skb, struct netlink_callback *cb, struct net_device *dev,
 		     struct net_device *filter_dev, int *idx);
 void us48_sw_port_flush_dynamic(struct us48_port *p);	/* learn limit set: flush the port's dynamic L2X entries; rtnl */
+int us48_sw_lpbk_sync(struct us48_port *p);	/* loopback test: SP_TREE after p->lpbk changed; rtnl */
 /* Stage 2: stacking tables on both units (HiGig links up first); one hwdom, cross-unit bridges in HW. No rtnl held. */
 int us48_sw_stack_up(struct us48_cmic *u0, struct us48_cmic *u1);
 #else
@@ -474,6 +479,7 @@ static inline void us48_sw_exit(void) { }
 static inline void us48_sw_unit_init(struct us48_cmic *u) { }
 static inline void us48_sw_unit_exit(struct us48_cmic *u) { }
 static inline void us48_sw_port_reapply(struct us48_port *p) { }
+static inline int us48_sw_lpbk_sync(struct us48_port *p) { return 0; }
 #endif
 
 /* Learn limit + station moves (us48_cmic_learn.c, #226): sysfs group for sysfs_groups[3]; event hook per L2_MOD_FIFO entry (rtnl). */

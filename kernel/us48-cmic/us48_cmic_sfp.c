@@ -358,6 +358,7 @@ static DEVICE_ATTR_RO(sfp_info);
 static struct attribute *us48_xe_attrs[] = {
 	&dev_attr_sfp_state.attr,
 	&dev_attr_sfp_info.attr,
+	&dev_attr_loopback_test.attr,
 	NULL
 };
 const struct attribute_group us48_xe_group = { .attrs = us48_xe_attrs };

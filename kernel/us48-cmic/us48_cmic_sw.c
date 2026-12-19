@@ -239,6 +239,12 @@ static bool stp_learns(u8 st)
 	return st == BR_STATE_LEARNING || st == BR_STATE_FORWARDING;
 }
 
+/* SP_TREE of a bridged port: the bridge state, or 0 (disabled) while its loopback test runs (us48_sw_lpbk_iso). */
+static u8 port_stp_hw(const struct us48_port *p)
+{
+	return p->lpbk ? 0 : stp_hw(p->stp);
+}
+
 /* SP_TREE_PORT<lport> in STG_TAB (ingress) and EGR_VLAN_STG (egress), same layout. */
 static int stg_port_set(struct us48_cmic *u, u8 stg, int lport, u8 hw)
 {
@@ -1648,7 +1654,7 @@ static int aw_join(struct us48_port *p, struct us48_br *b)
 	int lp = p->cfg->lport, ret;
 	u16 vid;
 
-	ret = stg_port_get(p->u, b->astg, lp, &pv->stg_old) ?: stg_port_set(p->u, b->astg, lp, stp_hw(p->stp));
+	ret = stg_port_get(p->u, b->astg, lp, &pv->stg_old) ?: stg_port_set(p->u, b->astg, lp, port_stp_hw(p));
 	if (ret)
 		return ret;
 	pv->hw = true;			/* from here aw_leave undoes it */
@@ -1693,7 +1699,7 @@ static int hw_join(struct us48_port *p, struct us48_br *b)
 		return ret;
 	if (b->aware)
 		return aw_join(p, b);
-	return stg_port_set(u, b->stg, lp, stp_hw(p->stp)) ?: br_vlan_member(u, b, lp, true) ?:
+	return stg_port_set(u, b->stg, lp, port_stp_hw(p)) ?: br_vlan_member(u, b, lp, true) ?:
 	       port_tab(u, lp, b->vid, hw_cml(p));
 }
 
@@ -1825,6 +1831,18 @@ static int l2_modid_check(struct us48_port *p)
 		return -EXDEV;
 	}
 	return 0;
+}
+
+/*
+ * Loopback test (us48_cmic_lpbk.c), after p->lpbk changed: SP_TREE 0 while the test runs, so looped frames stop at
+ * ingress (the MAC MIB has counted them by then; 48-1, 2026-12-19: rx = tx, cpu_rx 0); off writes the state the bridge
+ * set meanwhile. STP changes and a bridge join during the test go through port_stp_hw() too. Without a bridge the
+ * private VLAN goes to the CPU only (flood queue capped). rtnl.
+ */
+int us48_sw_lpbk_sync(struct us48_port *p)
+{
+	ASSERT_RTNL();
+	return p->br ? stg_port_set(p->u, br_stg(p->br), p->cfg->lport, port_stp_hw(p)) : 0;
 }
 
 static int sw_stp_set(struct us48_port *p, u8 state);
@@ -2011,7 +2029,7 @@ void us48_sw_port_reapply(struct us48_port *p)
 	ret = port_tab(p->u, lp, hw_vid(p), hw_cml(p));
 	if (!ret && p->br->aware && p->pv->hw)
 		ret = stg_port_get(p->u, p->br->astg, lp, &p->pv->stg_old) ?:
-		      stg_port_set(p->u, p->br->astg, lp, stp_hw(p->stp));
+		      stg_port_set(p->u, p->br->astg, lp, port_stp_hw(p));
 	if (ret)
 		netdev_err(p->ndev, "switchdev: bridge PORT_TAB/STG re-apply after bring-up failed (%d)\n", ret);
 }
@@ -2019,7 +2037,7 @@ void us48_sw_port_reapply(struct us48_port *p)
 static int sw_stp_set(struct us48_port *p, u8 state)
 {
 	u8 old = p->stp, stg = br_stg(p->br);
-	int ret = stg_port_set(p->u, stg, p->cfg->lport, stp_hw(state));
+	int ret = stg_port_set(p->u, stg, p->cfg->lport, p->lpbk ? 0 : stp_hw(state));
 
 	if (ret)
 		return ret;
