@@ -88,6 +88,10 @@ class Runner:
             raise Stop(f"commando geweigerd ({rule}): {cmd}")
 
     def freeze(self, what: str, e: Exception = None) -> None:
+        if e and "the switch restarted" in str(e):  # Console.sh saw the U-Boot banner: watchdog, power or memory
+            self.add(Check("switch-reset", self.part, "fail", f"De switch herstartte tijdens: {what} (watchdog, voeding of geheugen)",
+                           {"error": str(e)}))
+            raise Stop(f"de switch herstartte tijdens: {what}")
         if e and "failed on the switch" in str(e):  # Console.sh: the command ran and returned non-zero
             self.add(Check("command-failed", self.part, "fail", f"Commando mislukt op de switch: {what}", {"error": str(e)}))
             raise Stop(f"commando mislukt op de switch: {what}")
@@ -311,6 +315,7 @@ class Runner:
         self.part = "poe"
         self.add(*hwmon_checks(self.sh(CMD_HWMON, self.loop_s), model))
         self.part = "ddr"
+        self.emit({"type": "notice", "text": "Geheugentest (memtester, 64 MiB): dit duurt 5 tot 15 minuten."})
         self.add(memtester_check(self.sh(CMD_MEMTESTER, self.memtester_s)))
         self.level(2, "done")
 

@@ -161,6 +161,9 @@ class ScriptSerial:
             v = self.linux.get(cmd, "")
             if v is None:  # the console hangs on this command
                 return
+            if isinstance(v, bytes):  # raw console bytes without an end marker, e.g. a restart in the middle
+                self.out += f"{line}\r\n".encode() + v
+                return
             out, rc, *delay = v if isinstance(v, tuple) else (v, 0)  # (out, rc, seconds before the shell answers)
             reply = f"{line}\r\n__BEGIN__\r\n{self.noise}{out}{self.noise}__END__ {rc}\r\n# ".encode()
             if delay:
@@ -276,6 +279,18 @@ r, ev = runner(ScriptSerial(WARM, linux=slow), [IMG48])
 r.run()
 cid = {c.id: c.status for c in r.checks}
 assert "console-freeze" not in cid and cid["port-ge1"] == "pass" and cid["poe-chips"] == "pass" and cid["memtester"] == "pass", cid
+# a watchdog reset while a command runs (48-1, 2026-12-19): stop at once with that finding, not "console frozen" later
+boot = b"__BEGIN__\r\n[    1.0] x\r\n\r\nU-Boot usw-v1.1.6.122-gd2310f3e (Jun 03 2026 - 00:30:39)\r\n"
+r, ev = runner(ScriptSerial(WARM, linux=dict(LINUX, **{CMD_DMESG: boot})), [IMG48])
+r.run()
+cid = {c.id: c.status for c in r.checks}
+assert cid.get("switch-reset") == "fail" and "console-freeze" not in cid, cid
+assert "herstartte" in next(e["text"] for e in ev if e["type"] == "stop")
+# memtester takes minutes: the page says so before it starts
+r, ev = runner(ScriptSerial(WARM), [IMG48])
+r.run()
+i = next(i for i, e in enumerate(ev) if e.get("id") == "memtester")
+assert any(e["type"] == "notice" and "minuten" in e["text"] for e in ev[:i]), [e for e in ev if e["type"] == "notice"]
 print("ok runner")
 
 # ---- level 3 (task 5): LEDs and fan, always restored ----------------------------------------------------------------

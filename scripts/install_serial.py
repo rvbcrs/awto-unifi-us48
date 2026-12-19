@@ -141,6 +141,8 @@ class Console:
         while not (m := re.search(rb"__BEGIN__\r?\n(.*)__END__ (\d+)\r?\n", buf, re.S)):
             if time.time() > end:
                 raise Refused(f"no end of '{cmd[:40]}' within {timeout} s (console log: {self.log.name})")
+            if re.search(rb"(?m)^U-Boot usw-v", buf):  # no command prints this banner: the switch restarted
+                raise Refused(f"the switch restarted during '{cmd[:40]}' (console log: {self.log.name})")
             buf += self.read()
         text = m[1].decode(errors="replace").replace("\r", "")
         if int(m[2]):
