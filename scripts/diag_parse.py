@@ -166,7 +166,6 @@ def port_checks(text: str, model: Model) -> list:
                 cs.append(Check(f"port-{p}", "ports", "pass", "poort klaar", raw, p))
             else:
                 cs.append(Check(f"port-{p}", "ports", "warn", "status van de PHY onbekend", raw, p))
-        cs.append(Check(f"traffic-{p}", "ports", "skip", "verkeerstest volgt (deel 2)", port=p))
     return cs
 
 
@@ -249,3 +248,62 @@ def logo_restore(text: str) -> dict:
         d = f"/sys/class/leds/{m[1]}"
         out[m[1]] = [f"echo {m[2]} > {d}/trigger"] + ([f"echo {m[3]} > {d}/brightness"] if m[2] == "none" else [])
     return out
+
+
+# Loopback traffic test per port (part 2): the driver's loopback_test mode, pktblast, the MAC MIB via ethtool -S.
+LB_COUNTERS = ("tx_packets", "rx_packets", "rx_fcs_errors", "rx_code_errors", "rx_align_errors")
+LB_ERRORS = LB_COUNTERS[2:]
+LB_MIN = 50  # frames: the debug image sends 100-270 in the two bursts (KASAN; 48-1, 2026-12-19)
+
+
+def loopback_cmd(port: str) -> str:
+    """one port: up if it was admin down, mode on, counters, 2 x 500 ms pktblast (60 B, 1514 B), counters while the mode
+    is still on, mode off, admin state back. Lines: "lb P none|err", "b k=v ...", "a k=v ...", "lb P off=<rc>". Status 0."""
+    pat = "|".join(LB_COUNTERS)
+    lbc = ("lbc() { ethtool -S $P 2>/dev/null | awk '/^ *(" + pat + "):/ {sub(\":\", \"\", $1); printf \" %s=%s\", $1, $2}'; }")
+    return (f"P={port}; D=/sys/class/net/$P; {lbc}; "
+            'if [ ! -e $D/loopback_test ]; then echo "lb $P none"; else '
+            "f=$(cat $D/flags 2>/dev/null); up=$(( ${f:-0} & 1 )); [ $up = 1 ] || { ip link set $P up; sleep 2; }; "
+            'if echo 1 > $D/loopback_test; then sleep 1; echo "b$(lbc)"; '
+            "pktblast $P 60 500 >/dev/null 2>&1; pktblast $P 1514 500 >/dev/null 2>&1; sleep 2; "
+            'echo "a$(lbc)"; echo 0 > $D/loopback_test; echo "lb $P off=$?"; else echo "lb $P err"; fi; '
+            "[ $up = 1 ] || ip link set $P down; fi; :")
+
+
+def _lb_counters(text: str, tag: str) -> dict:
+    m = re.search(rf"^{tag}((?: \w+=\d+)*)\s*$", text, re.M)
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", m.group(1))} if m else {}
+
+
+def loopback_check(text: str, port: str) -> Check:
+    """the output of loopback_cmd(port) -> traffic-<port>: every frame sent must come back, without FCS/code errors"""
+    cid, q = f"traffic-{port}", re.escape(port)
+    if re.search(rf"^lb {q} none\b", text, re.M):
+        return Check(cid, "ports", "skip", "dit image heeft geen loopback-testmodus", port=port)
+    if re.search(rf"^lb {q} err\b", text, re.M):
+        return Check(cid, "ports", "fail", "loopback-testmodus ging niet aan", {"tail": text[-300:]}, port)
+    b, a = _lb_counters(text, "b"), _lb_counters(text, "a")
+    off = re.search(rf"^lb {q} off=(\d+)", text, re.M)
+    raw = {"before": b, "after": a, "off": int(off.group(1)) if off else None}
+    if "tx_packets" not in b or "tx_packets" not in a:
+        status, msg = "warn", "geen tellers gelezen"
+    else:
+        sent, back = a["tx_packets"] - b["tx_packets"], a.get("rx_packets", 0) - b.get("rx_packets", 0)
+        errors = sum(a.get(k, 0) - b.get(k, 0) for k in LB_ERRORS)  # xe has no rx_code_errors: missing counts as 0
+        raw.update(sent=sent, back=back, errors=errors)
+        if sent == 0:
+            status, msg = "fail", "niets verstuurd"
+        elif errors > 0:
+            status, msg = "fail", f"{errors} frames met FCS- of codefout ({back} van {sent} terug)"
+        elif sent - back > 2:
+            status, msg = "fail", f"{sent - back} van {sent} frames kwamen niet terug"
+        elif sent - back > 0:  # a frame of the switch's own (LLDP, STP) can fall between the two counter reads
+            status, msg = "warn", f"{sent - back} van {sent} frames kwamen niet terug, mogelijk achtergrondverkeer"
+        elif sent < LB_MIN:
+            status, msg = "warn", f"te weinig frames om te oordelen ({sent})"
+        else:
+            status, msg = "pass", f"{back} van {sent} frames foutloos terug"
+    if raw["off"] != 0:
+        status = "warn" if status == "pass" else status
+        msg += "; testmodus bleef aan, een herstart zet hem uit"
+    return Check(cid, "ports", status, msg, raw, port)

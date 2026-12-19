@@ -6,7 +6,7 @@ import time
 from diag_checks import MODELS, Check, forbidden
 from diag_parse import (CMD_DMESG, CMD_FAN_GET, CMD_HWMON, CMD_LED_BLINK, CMD_LED_CLEAR, CMD_LED_STATE, CMD_LOGO_STATE,
                         CMD_MEMTESTER, CMD_PORTS, CMD_REGS, CMD_SELFTEST, CMD_SER, FAN, dmesg_checks, fan_level, led_state, eeprom_checks,
-                        hwmon_checks, logo_restore, memtester_check, mtest_check, port_checks, reg_checks, selftest_checks,
+                        hwmon_checks, logo_restore, loopback_check, loopback_cmd, memtester_check, mtest_check, port_checks, reg_checks, selftest_checks,
                         ser_check, sf_probe_check, uboot_boot_checks)
 from install_from_stock import SLOT_B, Refused, uimage
 from install_serial import LOAD, MIN_BUILD, PROMPT, SCRATCH, in_slot
@@ -67,6 +67,7 @@ class Runner:
         self.gap_s = 2  # output after this much quiet is a (new) start, e.g. the power cycle
         self.loop_s = 180  # per-device loops (ports, hwmon). 48-1, 2026-12-19: ~2 s a port while fw-update reads the slots after boot
         self.shell_s, self.memtester_s, self.fan_wait_s = 300, 1800, 10  # memtester: 48-1 under load reached Bit Flip after 1000 s
+        self.lb_s = 60  # one port's loopback test: ~6 s, more on a loaded debug image
 
     # ---- plumbing ----
     def add(self, *cs: Check) -> None:
@@ -316,12 +317,32 @@ class Runner:
         out = self.sh(CMD_PORTS, self.loop_s)
         self.netdevs = re.findall(r"^((?:ge|xe)\d+) ", out, re.M)  # console noise ("kernel bad_magic=...") is not a port
         self.add(*port_checks(out, model))
+        n = sum(p in self.netdevs for p in model.ports + model.sfp)
+        self.emit({"type": "notice", "text": f"Verkeerstest per poort (loopback, zonder kabel): ongeveer 6 s per poort, {n} poorten."})
+        self.loopback()
         self.part = "poe"
         self.add(*hwmon_checks(self.sh(CMD_HWMON, self.loop_s), model))
         self.part = "ddr"
         self.emit({"type": "notice", "text": "Geheugentest (memtester, 64 MiB): dit duurt 5 tot 15 minuten."})
         self.add(memtester_check(self.sh(CMD_MEMTESTER, self.memtester_s)))
         self.level(2, "done")
+
+    def loopback(self) -> None:
+        """per port with a netdev: the driver's loopback test mode, pktblast, the MAC counters (part 2). A port whose
+        command does not finish is switched back in `finally` before the run stops."""
+        for p in self.model.ports + self.model.sfp:
+            if p not in self.netdevs:
+                self.add(Check(f"traffic-{p}", "ports", "skip", "geen netdev, geen verkeerstest", port=p))
+                continue
+            self.emit({"type": "port", "port": p, "state": "run"})
+            done = False
+            try:
+                out = self.sh(loopback_cmd(p), self.lb_s)
+                done = True
+            finally:
+                if not done:
+                    self.undo([f"echo 0 > /sys/class/net/{p}/loopback_test 2>/dev/null; :"], "ports")
+            self.add(loopback_check(out, p))
 
     def level3(self) -> None:
         """look and listen: every change is undone in `finally`, in reverse order, also after Stop or a lost console"""
@@ -364,7 +385,7 @@ class Runner:
         status = {"ja": "pass", "nee": "fail"}.get(got, "skip")
         self.add(Check(qid, part, status, f"{question} {got}"))
 
-    def undo(self, cmds: list) -> None:
+    def undo(self, cmds: list, part: str = "leds") -> None:
         failed = []
         for cmd in reversed(cmds):
             try:
@@ -376,4 +397,4 @@ class Runner:
             except (Refused, Stop) as e:
                 failed += [f"{cmd} ({e})"]
         if failed:
-            self.add(Check("restore", "leds", "warn", "Terugzetten mislukt; een herstart zet alles terug", {"failed": failed}))
+            self.add(Check("restore", part, "warn", "Terugzetten mislukt; een herstart zet alles terug", {"failed": failed}))

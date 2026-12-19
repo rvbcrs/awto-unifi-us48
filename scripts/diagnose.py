@@ -254,6 +254,15 @@ class Demo(Runner):
                            port=f"ge{i}"))
         for p, st in (("xe49", "fail"), ("xe50", "fail"), ("xe51", "pass"), ("xe52", "pass")):
             self.add(Check(f"port-{p}", "sfp", st, "netdev aanwezig" if st == "pass" else "geen netdev", port=p))
+        self.emit({"type": "notice", "text": "Verkeerstest per poort (loopback, zonder kabel): ongeveer 6 s per poort, 26 poorten."})
+        alive = {f"ge{i}" for i in range(1, 25)} | {"xe51", "xe52"}
+        for p in [f"ge{i}" for i in range(1, 49)] + ["xe49", "xe50", "xe51", "xe52"]:
+            if p not in alive:
+                self.add(Check(f"traffic-{p}", "ports", "skip", "geen netdev, geen verkeerstest", port=p))
+                continue
+            self.emit({"type": "port", "port": p, "state": "run"})
+            pace(0.15)
+            self.add(Check(f"traffic-{p}", "ports", "pass", "212 van 212 frames foutloos terug", port=p))
         self.add(Check("unit1-pcie", "unit1", "fail", "unit 1 niet gevonden op de PCIe-bus"))
         self.add(Check("pll-qgphy", "soc", "pass", "QGPHY-PLL in lock"))
         self.add(Check("poe-chips", "poe", "warn", "6 van 12 PoE-chips gevonden"))

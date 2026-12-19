@@ -46,6 +46,7 @@
   .p.gap { margin-left: 10px; }
   .p.sfpc { width: 36px; border-radius: 4px; }
   .p.pass { background: var(--pass); } .p.fail { background: var(--fail); } .p.warn { background: var(--warn); color: #3a2600; }
+  .p.run { background: var(--run); }  /* the port whose loopback test runs now */
   .p.sel, .row.sel { outline: 2px solid var(--run); outline-offset: 1px; }
   .legend { display: flex; gap: 14px; margin-top: 10px; color: var(--muted); font-size: 11px; }
   .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 6px; background: var(--skip); vertical-align: 1px; flex: none; }
@@ -135,15 +136,17 @@ function on(ev) {
     case "answered": if (st.ask && st.ask.id === ev.id) st.ask = null; break;
     case "notice": banner("info", ev.text); break;
     case "stop": banner("stop", ev.text); break;
-    case "done": busy = false; break;
+    case "port": st.run = ev.state === "run" ? ev.port : null; break;
+    case "done": busy = false; st.run = null; break;
   }
   later();
 }
 
 function cell(p, label, cls, checks) {
   const s = worst(checks.map(c => c.status));
-  const b = el("button", "p " + cls + " " + (s || ""), label);
-  b.title = p + ": " + (s ? WORD[s] : "nog niet getest");
+  const run = st.run === p && !checks.some(c => c.id === "traffic-" + p);
+  const b = el("button", "p " + cls + " " + (s || "") + (run ? " run" : ""), label);
+  b.title = p + ": " + (run ? "verkeerstest bezig" : s ? WORD[s] : "nog niet getest");
   if (st.sel && st.sel.port === p) b.classList.add("sel");
   b.onclick = () => { st.sel = { port: p, label: "Poort " + label }; render(); };
   return b;

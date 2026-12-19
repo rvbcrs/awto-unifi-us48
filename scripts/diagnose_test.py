@@ -66,7 +66,7 @@ assert rg["pll-qgphy"].status == "pass" and rg["pll-xg"].status == "pass"
 assert {c.id: c.status for c in reg_checks("ok 0 rreg 16 0x02031800 ack 30e00200 : 0f000000\n")}["pll-qgphy"] == "fail"  # board 5
 pc = {c.id: c for c in port_checks("ge1 1 1 up\nge2 1 1 down\nge3 0 1 down\nxe51 - - down\n", MODELS["eb62"])}
 assert pc["port-ge1"].status == "pass" and pc["port-ge3"].status == "fail" and pc["port-ge25"].status == "fail"
-assert pc["port-xe51"].status == "pass" and pc["port-xe49"].status == "fail" and pc["traffic-ge1"].status == "skip"
+assert pc["port-xe51"].status == "pass" and pc["port-xe49"].status == "fail" and "traffic-ge1" not in pc  # the runner tests traffic
 hw = {c.id: c for c in hwmon_checks("lm75b 31000\n" + "bcm59111 45000\n" * 6, MODELS["eb62"])}
 assert hw["poe-chips"].status == "fail" and "6" in hw["poe-chips"].text and hw["poe-temp"].status == "pass"
 assert memtester_check("rc=0\nDone.\n").status == "pass" and memtester_check("rc=2\n  Stuck Address : FAILURE\n").status == "fail"
@@ -295,6 +295,55 @@ r.run()
 i = next(i for i, e in enumerate(ev) if e.get("id") == "memtester")
 assert any(e["type"] == "notice" and "minuten" in e["text"] for e in ev[:i]), [e for e in ev if e["type"] == "notice"]
 print("ok runner")
+
+# ---- loopback traffic test per port (part 2): command, verdict, runner ----------------------------------------------
+from diag_parse import LB_COUNTERS, loopback_check, loopback_cmd  # noqa: E402
+assert LB_COUNTERS == ("tx_packets", "rx_packets", "rx_fcs_errors", "rx_code_errors", "rx_align_errors")
+ok = ("b tx_packets=2 rx_packets=2 rx_fcs_errors=0 rx_code_errors=0 rx_align_errors=0\n"
+      "a tx_packets=214 rx_packets=214 rx_fcs_errors=0 rx_code_errors=0 rx_align_errors=0\nlb ge2 off=0\n")  # 48-1 ge2, spike B
+c = loopback_check(ok, "ge2")
+assert (c.id, c.part, c.port, c.status) == ("traffic-ge2", "ports", "ge2", "pass") and c.raw["sent"] == 212, c
+assert loopback_check(ok.replace("a tx_packets=214 rx_packets=214 rx_fcs_errors=0",
+                              "a tx_packets=214 rx_packets=214 rx_fcs_errors=30"), "ge2").status == "fail"
+assert loopback_check(ok.replace("a tx_packets=214 rx_packets=214 rx_fcs_errors=0 rx_code_errors=0",
+                              "a tx_packets=214 rx_packets=214 rx_fcs_errors=0 rx_code_errors=4"), "ge2").status == "fail"
+lost = loopback_check(ok.replace("rx_packets=214", "rx_packets=150"), "ge2")
+assert lost.status == "fail" and "64 van 212" in lost.text, lost
+assert loopback_check(ok.replace("rx_packets=214", "rx_packets=213"), "ge2").status == "warn"
+assert loopback_check("lb ge2 none\n", "ge2").status == "skip"
+assert loopback_check("lb ge2 err\n", "ge2").status == "fail"
+assert loopback_check("", "ge2").status == "warn"  # no counter lines at all
+assert loopback_check(ok.replace("tx_packets=214 rx_packets=214", "tx_packets=2 rx_packets=2"), "ge2").status == "fail"
+assert loopback_check(ok.replace("tx_packets=214 rx_packets=214", "tx_packets=40 rx_packets=40"), "ge2").status == "warn"
+left = loopback_check(ok.replace("off=0", "off=1"), "ge2")
+assert left.status == "warn" and "herstart" in left.text, left
+x = ("b tx_packets=0 rx_packets=0 rx_fcs_errors=0 rx_align_errors=0\n"  # xe has no rx_code_errors (48-1 xe51, spike B)
+     "a tx_packets=266 rx_packets=266 rx_fcs_errors=0 rx_align_errors=0\nlb xe51 off=0\n")
+assert loopback_check(x, "xe51").status == "pass"
+for m in MODELS.values():
+    for prt in m.ports + m.sfp:
+        assert forbidden(loopback_cmd(prt)) is None, prt
+        assert forbidden(f"echo 0 > /sys/class/net/{prt}/loopback_test 2>/dev/null; :") is None, prt
+
+# runner: a test per port with a netdev, a skip for the others, a "run" event before each verdict
+LB = dict(LINUX, **{CMD_PORTS: "ge1 1 1 down\nxe51 - - down\n", loopback_cmd("ge1"): ok.replace("ge2", "ge1"),
+                    loopback_cmd("xe51"): x})
+r, ev = runner(ScriptSerial(WARM, linux=LB), [IMG48])
+r.run()
+cid = {c.id: c for c in r.checks}
+assert cid["traffic-ge1"].status == "pass" and cid["traffic-xe51"].status == "pass", {k: v.status for k, v in cid.items()}
+assert cid["traffic-ge2"].status == "skip" and "geen netdev" in cid["traffic-ge2"].text
+i = next(i for i, e in enumerate(ev) if e.get("id") == "traffic-ge1")
+assert {"type": "port", "port": "ge1", "state": "run"} in ev[:i]
+assert any(e["type"] == "notice" and "Verkeerstest" in e["text"] for e in ev[:i])
+assert sum(1 for s in r.con.s.sent if "loopback_test" in s) == 2, [s for s in r.con.s.sent if "loopback_test" in s]
+# review focus 1: the console hangs in the middle of a port test: the port is switched back before the run stops
+r, ev = runner(ScriptSerial(WARM, linux=dict(LB, **{loopback_cmd("ge1"): None})), [IMG48])
+r.lb_s = 0.5
+r.run()
+assert any("echo 0 > /sys/class/net/ge1/loopback_test" in s for s in r.con.s.sent), r.con.s.sent[-3:]
+assert any(e["type"] == "stop" for e in ev)
+print("ok loopback")
 
 # ---- level 3 (task 5): LEDs and fan, always restored ----------------------------------------------------------------
 from diag_parse import CMD_FAN_GET, CMD_LED_BLINK, CMD_LED_CLEAR, CMD_LED_STATE, CMD_LOGO_STATE, FAN, LEDS, logo_restore  # noqa: E402
