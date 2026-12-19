@@ -393,4 +393,24 @@ assert "window.REPORT" in html and "</script><b>" not in html
 assert post("/start")[0] == 202  # a finished run can be started again
 s1.close(), s2.close()
 httpd.shutdown()
+class UndoRunner(Runner):
+    """two questions, then the restore that level 3 runs in its finally"""
+    def run(self):
+        try:
+            self.got = [self.ask("leds-ports", "Knipperen alle groene poortleds?", ["ja", "nee", "overslaan"]),
+                        self.ask("fan-audible", "Draait de fan nu hoorbaar harder?", ["ja", "nee", "overslaan"])]
+        finally:
+            self.restored = True
+        self.emit({"type": "done"})
+
+
+# Ctrl-C or SIGTERM while a question is open: the questions are answered "overslaan" and the restore runs
+ur = []
+app2 = App(lambda emit, ask: ur.append(UndoRunner(None, emit, ask, [])) or ur[-1], Path(tempfile.mkdtemp()))
+app2.start()
+for _ in range(200):
+    if app2.pending:
+        break
+    time.sleep(0.01)
+assert app2.abort(5) and ur[0].restored and ur[0].got == ["overslaan", "overslaan"], ur[0].__dict__.get("got")
 print("ok server")

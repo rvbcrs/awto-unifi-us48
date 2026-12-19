@@ -12,6 +12,7 @@ The page is served on 127.0.0.1 only. Needs Python 3.8+ with pyserial.
 """
 import argparse
 import json
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,10 @@ def tool_version() -> str:
         return "dev"
 
 
+def _skip(choices: list) -> str:
+    return "overslaan" if "overslaan" in choices else choices[-1]  # the model question ends in "weet ik niet"
+
+
 class App:
     """one run at a time; every event is kept so a tab opened later sees the whole run"""
 
@@ -53,6 +58,7 @@ class App:
         self.factory, self.out = runner_factory, out
         self.cond = threading.Condition()
         self.events, self.pending, self.runner, self.thread = [], {}, None, None
+        self.aborting = False
 
     def emit(self, ev: dict) -> None:
         with self.cond:
@@ -65,6 +71,9 @@ class App:
         with self.cond:
             p = self.pending.setdefault(qid, [choices, None])
             while p[1] is None:
+                if self.aborting:
+                    p[1] = _skip(choices)
+                    break
                 self.cond.wait()
             del self.pending[qid]
         self.emit({"type": "answered", "id": qid, "choice": p[1]})
@@ -78,6 +87,19 @@ class App:
             p[1] = choice
             self.cond.notify_all()
         return True
+
+    def abort(self, wait: float = 150) -> bool:
+        """Ctrl-C or SIGTERM during a run: this and every later question gets "overslaan", so level 3's finally puts the
+        LEDs and the fan back before the program ends. True when the run ended within `wait` seconds."""
+        with self.cond:
+            self.aborting = True
+            for p in self.pending.values():
+                if p[1] is None:
+                    p[1] = _skip(p[0])
+            self.cond.notify_all()
+        if self.thread:
+            self.thread.join(wait)
+        return not self.running()
 
     def running(self) -> bool:
         return bool(self.thread and self.thread.is_alive())
@@ -276,11 +298,18 @@ def main(argv=None) -> int:
     print(f"Diagnose: {url}  (Ctrl-C stops)", flush=True)
     if not a.no_browser:
         webbrowser.open(url)
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    for sig in ("SIGTERM", "SIGHUP"):  # a closed terminal or a kill: the same clean stop as Ctrl-C
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), interrupt)
     try:
         threading.Event().wait()
     except KeyboardInterrupt:
         if app.running():
-            print("\nStopped during a run: LEDs or fan may still be in a test state; a restart of the switch resets them.")
+            print("\nStopping: putting the LEDs and the fan back ...", flush=True)
+            if not app.abort():
+                print("The switch did not answer: LEDs or fan may still be in a test state; a restart of the switch resets them.")
     httpd.shutdown()
     return 0
 
